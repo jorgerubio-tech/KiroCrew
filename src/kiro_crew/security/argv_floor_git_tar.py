@@ -1186,6 +1186,10 @@ def _is_git_tar_to_self(text_lower: str, *, raw_text: "str | None" = None) -> bo
 def _git_tar_readings(text_lower: str, raw_text: "str | None") -> bool:
     """The outermost readings of ``_is_git_tar_to_self`` (its docstring), each with its own memo."""
     raw = _RAW_COMMAND.set(text_lower if raw_text is None else raw_text)
+    # This floor splits glued separators itself (``_GLUE_SPLIT`` below), so it reads the
+    # shared walk WITHOUT the glued-mint padded frame, whose resolved-vs-written frame
+    # sequence its own cased/lowered pairing cannot line up.
+    no_glue = _shell_normalizer._glue._WALK_NO_GLUE.set(True)
     try:
         # Union of two readings, refuse on either: main's lowered-variable read
         # and the exact-case read (which can only ADD a refusal). The exact read
@@ -1207,6 +1211,7 @@ def _git_tar_readings(text_lower: str, raw_text: "str | None") -> bool:
                 _EXACT_VARS.reset(token)
         return False
     finally:
+        _shell_normalizer._glue._WALK_NO_GLUE.reset(no_glue)
         _RAW_COMMAND.reset(raw)
 
 

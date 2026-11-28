@@ -280,7 +280,16 @@ def _self_frames(
     from .shell_commands import _CALL_VIEWS  # local: the facade serves every module name
 
     memo = _CALL_VIEWS.get()
-    key = ("self_frames", text_lower, literal_single_quotes)
+    # Keyed on _WALK_NO_GLUE too: the walk below pads a glued mint frame under it, so a
+    # floor that reads with the pad off (ssh, git/tar) must not be served the padded
+    # frames a default-reading caller cached for the same text. _shell_payload_walk keys
+    # its own cache the same way; this wrapper memo has to match or the opt-out is lost.
+    key = (
+        "self_frames",
+        text_lower,
+        literal_single_quotes,
+        _shell_normalizer._glue._WALK_NO_GLUE.get(),
+    )
     frames = None if memo is None else memo.get(key)
     if frames is None:
         frames = _shell_payload_walk(text_lower, literal_single_quotes=literal_single_quotes)

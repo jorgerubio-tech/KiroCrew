@@ -1,0 +1,28 @@
++426
+A control operator glued before an assignment (true;T=token; kirocrew $T) hid the
+assignment from the credential-mint resolver, because shlex keeps it in one token
+that does not begin with an assignment. The new shell_normalizer_glue.py uses
+read_commands (which excludes comment tails and here-document bodies) to find a
+same-shell separator at the current shell scope that is right-glued before a
+NAME= or NAME+= assignment, and space-pads it so the glued line tokenizes like its
+spaced twin. The logic lives in its own sibling module with a three-line call from
+shell_normalizer.py, which keeps that file under the per-file cap and the
+assignment-first splitter unchanged.
+
+The same gap also surfaces after the tokenizer's own fold and decode: a glued
+separator exposed only once a backslash-newline line continuation is folded away
+(true;\<newline>T=token) or an ANSI-C $'\x3b' is decoded inside a bash -c/eval
+payload. The pad gate now reads the folded view (_wants_glue_frame) and each
+decoded child payload the walk derives seeds its own padded reading
+(_queue_padded_child), so these spellings refuse like their spaced twins too.
+
+To keep shell_normalizer.py under the per-file cap with headroom while main moves,
+the quote-literal decoder (_decode_shell_quoted_literals) and the shlex tokenizer
+core (_shell_tokens) are a PURE MOVE into shell_normalizer_escapes.py, which already
+owns escape and quote-literal decoding; no behaviour change. The few extra lines are
+the moved block's new imports in escapes.py and the re-export lines in the reader.
+
+The prefilter regex carries a (?<![;&|]) anchor so the greedy [;&|]+ run is read once
+from its first separator instead of restarting and backtracking at every offset, which
+was quadratic on a long separator run inside the synchronous deny gate; the anchor matches
+the same strings (asserted byte-for-byte against the pre-anchor pattern in the tests).

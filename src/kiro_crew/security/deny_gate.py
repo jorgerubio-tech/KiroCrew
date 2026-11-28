@@ -240,7 +240,9 @@ def _deny_segment_views(segment: str, emit_self: bool = True) -> tuple[str, ...]
     # like the walk below: this is the permission gate, so a decoder that raises
     # must cost the extra view, never the decision.
     try:
-        start = _shell_normalizer._decode_shell_quoted_literals(segment).lower()
+        start = (
+            _submodule("shell_normalizer_escapes")._decode_shell_quoted_literals(segment).lower()
+        )
     except Exception:
         logger.debug("deny-view quote decode failed; raw view only", exc_info=True)
         start = segment.lower()

@@ -1257,20 +1257,30 @@ def _is_ssh_to_self(
     so a reused verdict is the one this depth and this casing would give."""
     from .shell_commands import _CALL_VIEWS  # local: the facade serves every module name
 
-    memo = _CALL_VIEWS.get()
-    reading = (
-        _MAIN_READING.get(),
-        _LITERAL_HOSTS.get(),
-        _HEREDOC_RESET.get(),
-        _WHOLE_ECHO.get(),
-        _ssh_reading_depth.get(),
-    )
-    key = ("ssh_to_self", text_lower, own_line, raw_text, *reading)
-    if memo is None:
-        return _ssh_to_self_union(text_lower, own_line, raw_text)
-    if key not in memo:
-        memo[key] = _ssh_to_self_union(text_lower, own_line, raw_text)
-    return bool(memo[key])
+    # Read the shared walk WITHOUT the glued-mint padded frame. This floor pairs its lowered
+    # (assignment-resolved) and cased (as-written) walks by position and count in
+    # ``_judge_ssh_to_self``; the padded top frame binds an assignment the as-written frame does
+    # not, so it desyncs the two frame sequences, and the count-only pairing would then read every
+    # frame lowered and drop a cased reading -- losing a refusal main makes. The git/tar floor opts
+    # out the same way (argv_floor_git_tar.py). The pad still reaches every other floor.
+    no_glue = _shell_normalizer._glue._WALK_NO_GLUE.set(True)
+    try:
+        memo = _CALL_VIEWS.get()
+        reading = (
+            _MAIN_READING.get(),
+            _LITERAL_HOSTS.get(),
+            _HEREDOC_RESET.get(),
+            _WHOLE_ECHO.get(),
+            _ssh_reading_depth.get(),
+        )
+        key = ("ssh_to_self", text_lower, own_line, raw_text, *reading)
+        if memo is None:
+            return _ssh_to_self_union(text_lower, own_line, raw_text)
+        if key not in memo:
+            memo[key] = _ssh_to_self_union(text_lower, own_line, raw_text)
+        return bool(memo[key])
+    finally:
+        _shell_normalizer._glue._WALK_NO_GLUE.reset(no_glue)
 
 
 def _ssh_to_self_union(text_lower: str, own_line: bool, raw_text: "str | None") -> bool:

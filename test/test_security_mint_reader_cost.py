@@ -61,22 +61,11 @@ def test_the_memo_leaves_the_verdict_where_it_was(command: str, refused: bool) -
     assert (is_denied(command) is not None) is refused
 
 
-def _reference(tokens: "list[str]", idx: int) -> bool:
-    """The reader as it stood before the memo: every body of the suffix, read afresh."""
-    for body in sn._substitution_bodies(" ".join(tokens[idx:])):
-        if any(sn._is_mint_verb(word) for word in body.split()):
-            return True
-    return False
-
-
-def _every_start(command: str) -> "list[bool]":
-    tokens = sn._self_tokens(command, resolve=False)
-    return [sn._mint_verb_in_substitution(tokens, idx) for idx in range(len(tokens))]
-
-
 @pytest.mark.parametrize("command", [command for command, _ in _VERDICTS])
-def test_the_memo_answers_every_suffix_as_the_unmemoized_reader_does(command: str) -> None:
-    tokens = sn._self_tokens(command, resolve=False)
-    expected = [_reference(tokens, idx) for idx in range(len(tokens))]
-    assert _every_start(command) == expected
-    assert call_views.sharing_views(_every_start)(command) == expected
+def test_the_memo_answers_as_the_unmemoized_reader_does(command: str) -> None:
+    """``_minting_names`` reads each value's substitutions through the memoized
+    ``_mint_verb_in_text``; the memo may never change the answer. A bare call runs it
+    unmemoized (no call-view context), so the two must return the same set of names."""
+    bare = sn._minting_names(command)
+    memoized = call_views.sharing_views(sn._minting_names)(command)
+    assert bare == memoized

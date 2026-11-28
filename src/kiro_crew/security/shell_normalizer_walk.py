@@ -325,7 +325,16 @@ def _is_message_flag_command(text: str) -> bool:
 
 
 def _substitution_bodies(text: str, *, raw_source: bool = False) -> "list[str]":
-    """Return substitution bodies, not the unrelated commands after their closers.
+    """The body text of each substitution in *text*; see :func:`_substitution_body_spans`."""
+    return [body for body, _proven in _substitution_body_spans(text, raw_source=raw_source)]
+
+
+def _substitution_body_spans(text: str, *, raw_source: bool = False) -> "list[tuple[str, bool]]":
+    """Return ``(body, proven)`` for each substitution, not the unrelated commands after
+    their closers. *proven* is False when the substitution never closed and the body is the
+    whole remainder -- a caller that recurses into bodies must NOT recurse into an unproven
+    one, which is the remainder it already holds (re-scanning it is quadratic and finds
+    nothing new).
 
     Shared closers track quotes, nesting, comments and case arms; an unproven span
     yields the whole remainder. In *raw_source*, a message-flag command
@@ -379,7 +388,7 @@ def _substitution_bodies(text: str, *, raw_source: bool = False) -> "list[str]":
         if message_shaped
         else None
     )
-    bodies: list[str] = []
+    bodies: list[tuple[str, bool]] = []
     quote_at: "dict[int, tuple[int, bool]] | None" = None
     i = 0
     while i < len(text):
@@ -389,7 +398,7 @@ def _substitution_bodies(text: str, *, raw_source: bool = False) -> "list[str]":
         if text.startswith(("<(", ">(", "$("), i):
             quote_at = quote_at or _quote_states(text)
             end, proven = _matching_close_paren(text, i + 2, quote_at[i + 2])
-            bodies.append(text[i + 2 : end - 1] if proven else text[i + 2 :])
+            bodies.append((text[i + 2 : end - 1] if proven else text[i + 2 :], proven))
             i = end
             continue
         if text[i] == "`" and (live_openers is None or i in live_openers):
@@ -399,7 +408,7 @@ def _substitution_bodies(text: str, *, raw_source: bool = False) -> "list[str]":
                 # Inside backticks bash drops the backslash before ``\``, ``` and
                 # ``$`` before it runs the body, so ``\\`` + newline is a continuation.
                 body = _BACKTICK_BODY_ESCAPE_RE.sub(r"\1", body)
-            bodies.append(body)
+            bodies.append((body, proven))
             i = end
         else:
             i += 1
@@ -1061,6 +1070,19 @@ def _close_paren_walk(
                     jumped = True
                     break
                 continue
+            # A backtick substitution inside ``$( )`` is command text: its own
+            # ``)`` is output, not the substitution's closer, so skip to the
+            # matching backtick exactly as the ``${ }`` frame above does. Without
+            # this, ``$(: `echo )`; printf <verb>)`` closed at the ``)`` inside the
+            # backtick and the ``printf`` behind it was never scanned.
+            if ch == "`":
+                close = _backtick_closer(text, off + 1)
+                if close < 0:
+                    break
+                pos = close + 1
+                state, ansi = 0, False
+                jumped = True
+                break
             # A ``#`` opens a comment only at the START of a word, and the
             # character before it is read as the shell reads it -- a folded
             # continuation leaves ``a\`` + newline + ``#b`` one ordinary word.

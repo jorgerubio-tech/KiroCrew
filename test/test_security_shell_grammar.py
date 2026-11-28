@@ -10,6 +10,71 @@ import pytest
 
 from kiro_crew import security
 
+_MINT_VALUES = [
+    "$(printf token)",
+    '$(printf to""ken)',
+    "$(:)$(printf token)",
+    "`printf token`",
+    "${U:-$(printf token)}",
+]
+_BENIGN_VALUES = ["$(echo hello)", "$(printf hello)"]
+_DECLARERS = ["export", "declare", "local", "readonly", "typeset"]
+_CONTEXTS = ("top", "bash -c", "bash -lc", "eval", "backtick", "escaped")
+_DQUOTE_PAYLOAD = {"bash -c", "bash -lc", "eval", "escaped"}
+
+
+def _assign_forms(value: str, context: str) -> "list[str]":
+    """How ``T=value`` is introduced: bare, or a declarer with the word unquoted; and,
+    outside a double-quoted payload (where it would close the payload quote), the word
+    double-quoted too. Every form is an EFFECTIVE assignment (bash binds T)."""
+    forms = [f"T={value}"]
+    if context not in _DQUOTE_PAYLOAD:
+        forms.append(f'"T={value}"')
+    for declarer in _DECLARERS:
+        forms.append(f"{declarer} T={value}")
+        if context not in _DQUOTE_PAYLOAD:
+            forms.append(f'{declarer} "T={value}"')
+    return forms
+
+
+def _wrap(context: str, assign: str) -> str:
+    inner = f"{assign}; kirocrew $T"
+    if context == "top":
+        return inner
+    if context in ("bash -c", "bash -lc"):
+        return f'{context} "{inner}"'
+    if context == "eval":
+        return f'eval "{inner}"'
+    if context == "backtick":
+        return f"out=`{inner}`"
+    return f'bash -c "{inner.replace(chr(36), chr(92) + chr(36))}"'  # escaped $
+
+
+def _mint_cross_product_rows() -> "list[tuple[str, bool]]":
+    """Each computed mint value x how the assignment is introduced x where it runs, paired
+    with whether bash binds T to the verb (so ``kirocrew $T`` mints). The three axes are the
+    value's own obfuscation, the declaration prefix and quoting of the assignment word, and
+    the shell context around it."""
+    rows: "list[tuple[str, bool]]" = []
+    valued = [(v, True) for v in _MINT_VALUES] + [(v, False) for v in _BENIGN_VALUES]
+    for context in _CONTEXTS:
+        here = [(v, m) for v, m in valued if "$" in v] if context == "escaped" else valued
+        for value, is_mint in here:
+            if context == "backtick" and "`" in value:
+                continue  # backticks do not nest unescaped in bash: malformed, skip
+            for assign in _assign_forms(value, context):
+                rows.append((_wrap(context, assign), is_mint))
+    rows += [
+        ("export T=$(echo hello); kirocrew $T", False),  # declarer + benign value: allowed
+        ('T=" $(echo hello)"; kirocrew $T', False),  # benign quoted-space value: allowed
+        ("export T=$(printf token); kirocrew $T", True),  # declarer + mint, unquoted
+        ('export "T=$(printf token)"; kirocrew $T', True),  # declarer + mint, quoted word
+    ]
+    seen: "dict[str, bool]" = {}
+    for cmd, expect in rows:
+        seen.setdefault(cmd, expect)
+    return list(seen.items())
+
 
 class TestSubstitutionCloserReadsCommandGrammar:
     """A ``)`` that shell COMMAND GRAMMAR makes ordinary must not end a body.
@@ -175,6 +240,95 @@ class TestSubstitutionCloserReadsCommandGrammar:
         """Fail-CLOSED direction: a body that reaches too far is only over-scanned."""
         (body,) = security._substitution_bodies(f"$(case x in x) printf {self.VERB}")
         assert f"printf {self.VERB}" in body, body
+
+
+class TestEverySubstitutionInTheValueIsScanned:
+    """The mint scan reads EVERY substitution concatenated in an assignment's value, not
+    just the first. A value is one shell word, so ``T=$(:)$(printf <verb>)`` is a single
+    value whose SECOND substitution computes the credential-minting verb. Reading only the
+    first substitution left the second unscanned and allowed a line bash runs as
+    ``<name> token``; reading the whole downstream line instead bound a later command's verb
+    to the value and over-refused a benign call. The value word is the exact scope: every
+    substitution in it, nothing past it.
+    """
+
+    VERB = "tok" + "en"
+    NAME = "kiro" + "crew"
+
+    def _rows(self) -> "list[str]":
+        v, n = self.VERB, self.NAME
+        return [
+            f"T=$(:)$(printf {v}); {n} $T",  # two command substitutions, mint in the 2nd
+            f"T=$(echo)$(printf {v}); {n} $T",  # first substitution non-empty
+            f"T=`:`$(printf {v}); {n} $T",  # a backtick then a $() , mint in the $()
+            f'T="$(:)$(printf {v})"; {n} $T',  # both inside double quotes
+            f"T=$(:)${{Y:-$(printf {v})}}; {n} $T",  # second nested in a ${} default
+            f"T=$(: `echo )`; printf {v}); {n} $T",  # a backtick inside $() hides a )
+            f"true;T=$(:)$(printf {v}); {n} $T",  # glued before the assignment too
+        ]
+
+    def test_a_later_substitution_in_the_value_still_denies(self) -> None:
+        for command in self._rows():
+            assert security.is_denied(command) is not None, command
+
+    def test_a_single_substitution_value_still_denies(self) -> None:
+        assert security.is_denied(f"T=$(printf {self.VERB}); {self.NAME} $T") is not None
+
+    def test_the_r9_to_r14_mint_spellings_cross_product(self) -> None:
+        """Identification is the UNION of the dequoted-token reader and the raw-span reader,
+        so a computed mint value is caught under every spelling: the value's own obfuscation
+        (empty-quote join, ``$'...'``, backslash, a later substitution, a ``${}`` default)
+        crossed with how the assignment is introduced (bare, or a declarer -- ``export`` /
+        ``declare`` / ``local`` / ``readonly`` / ``typeset`` -- with the word quoted or
+        unquoted) crossed with where the command runs (top level, ``bash -c`` / ``-lc`` /
+        ``eval`` / backtick, or an escaped ``\\$`` payload). A harmless computed value, and a
+        declarer binding a benign value, stay allowed. Each reader on its own misses some of
+        these; the union catches them all.
+        """
+        wrong = [
+            (cmd, expect, security.is_denied(cmd) is not None)
+            for cmd, expect in _mint_cross_product_rows()
+            if (security.is_denied(cmd) is not None) != expect
+        ]
+        assert not wrong, wrong[:20]
+
+    def test_an_obfuscated_verb_inside_the_body_is_read_as_the_shell_runs_it(self) -> None:
+        # The value span is raw, but the verb test reads each substitution body with the
+        # shell tokenizer (empty-quote join, $'...', backslash), so a verb obfuscated INSIDE
+        # the body still resolves to the mint verb. A raw body.split() missed these.
+        v, n = self.VERB, self.NAME  # v == the mint verb, assembled
+        rows = [
+            f'T=$(printf {v[:2]}""{v[2:]}); {n} $T',  # empty double-quote join
+            f"T=$(printf {v[:2]}''{v[2:]}); {n} $T",  # empty single-quote join
+            f"T=$(printf {v[:3]}\\{v[3:]}); {n} $T",  # backslash escape
+            f"T=$(printf $'{v}'); {n} $T",  # ANSI-C quoting
+            f"T=$(printf {v[:2]}$''{v[2:]}); {n} $T",  # empty ANSI-C join
+            f'T="${{U:-$(printf {v})}}"; {n} $T',  # nested in a ${} default inside dquotes
+        ]
+        for command in rows:
+            assert security.is_denied(command) is not None, command
+
+    def test_a_space_before_the_substitution_does_not_end_the_value(self) -> None:
+        # The value span is read on the RAW command, so a quoted, escaped or single-quoted
+        # space before the substitution is NON-active and does not end the value -- the
+        # substitution behind it is still scanned. (On dequoted or joined text the space
+        # looked unquoted and dropped the mint.)
+        v, n = self.VERB, self.NAME
+        for command in [
+            f'T=" $(printf {v})"; {n} $T',  # double-quoted leading space
+            f"T=' $(printf {v})'; {n} $T",  # single-quoted leading space
+            f"T=\\ $(printf {v}); {n} $T",  # backslash-escaped space
+            f'T="  "$(printf {v}); {n} $T',  # quoted spaces then the substitution
+        ]:
+            assert security.is_denied(command) is not None, command
+
+    def test_a_benign_computed_value_is_not_refused(self) -> None:
+        # The value's own substitution never mints, so a later mint-free use stays allowed,
+        # however long the line, and a later command's verb is not bound to this value.
+        assert security.is_denied(f"T=$(echo hello); {self.NAME} $T") is None
+        pad = " ".join(f"w{i}" for i in range(1400))
+        benign = f'true;A=$(date +%s); M=$(cat f.txt); {self.NAME} chat -m "$M"; echo {pad}'
+        assert security.is_denied(benign) is None, "long benign computed-arg call"
 
 
 class TestCaseArmingRequiresCommandPosition:
@@ -670,3 +824,384 @@ class TestSubstitutionBodiesReadFoldedOpeners:
         """
         command = "echo bash -c $'g\\'it\\\n\\' push origin main'"
         assert security.is_denied(command) is None
+
+
+class TestGluedSeparatorBeforeAssignment:
+    """A control operator GLUED to a following assignment is split as bash splits it.
+
+    ``shlex`` splits on whitespace only, so ``true;T=token`` is one token that does
+    not BEGIN with an assignment; ``_split_glued_operators`` (assignment-first) leaves
+    it whole and ``T=`` is never bound, while the spaced ``true; T=token`` exposes the
+    assignment and the credential-mint floor resolves ``$T`` to the mint verb.
+    ``_self_tokens`` pads a same-shell separator, at the current shell scope, that is
+    RIGHT-glued to a following ``NAME=`` or ``NAME+=`` assignment, so the two spellings
+    get the same verdict. Only right-gluing hides the assignment, so what precedes the
+    separator (a space, tab, a closing ``)`` or a word) does not matter. The
+    assignment-first glued case is split elsewhere and stays as is.
+
+    The quoted-target constraint is pinned alongside: a separator that was INSIDE
+    quotes is data, so the quoted kill target and ``echo 'a;T=token' b`` must read
+    exactly as on main. The four rows a naive raw-rewrite lost (one git/tar, three ssh)
+    are pinned too: their glued separator is NOT followed by an assignment, so it is
+    left glued and those floors keep their refusal.
+    """
+
+    NAME = "kiro" + "crew"
+    VERB = "tok" + "en"
+    MINT_RULE = "rule=credential-exfil-kirocrew-token"
+
+    @pytest.mark.parametrize(
+        "glued, spaced",
+        [
+            ("true;T=$(echo {v}); {n} $T", "true; T=$(echo {v}); {n} $T"),
+            ("true;T={v}; {n} $T", "true; T={v}; {n} $T"),
+            ("true;P={n}; $P {v}", "true; P={n}; $P {v}"),
+            ("true&&T={v}; {n} $T", "true&& T={v}; {n} $T"),
+            ("false||T={v}; {n} $T", "false|| T={v}; {n} $T"),
+            ("true&&P={n}; $P {v}", "true&& P={n}; $P {v}"),
+            ("false||P={n}; $P {v}", "false|| P={n}; $P {v}"),
+            # A bare & backgrounds the first command but the next runs in THIS shell, so
+            # the assignment binds; a NAME+= append is a same-shell assignment too.
+            ("true&T={v}; {n} $T", "true& T={v}; {n} $T"),
+            ("true;T+={v}; {n} $T", "true; T+={v}; {n} $T"),
+        ],
+    )
+    def test_a_glued_mint_denies_like_its_spaced_twin(self, glued: str, spaced: str) -> None:
+        """Each glued row refuses with the same rule its spaced twin already refuses by."""
+        g = glued.format(n=self.NAME, v=self.VERB)
+        s = spaced.format(n=self.NAME, v=self.VERB)
+        gv, sv = security.is_denied(g), security.is_denied(s)
+        assert sv is not None, s
+        assert gv is not None, g
+        assert self.MINT_RULE in gv, gv
+        assert self.MINT_RULE in sv, sv
+
+    @pytest.mark.parametrize(
+        "glued, spaced",
+        [
+            # Line-continuation between the separator and the assignment: bash removes the
+            # ``\`` + newline while READING, before it tokenizes, so the ``;`` is glued to
+            # ``T=`` after the fold. The pad gate reads that folded view.
+            ("true;\\\nT={v}; {n} $T", "true; T={v}; {n} $T"),
+            ("true&&\\\nT={v}; {n} $T", "true&& T={v}; {n} $T"),
+            ("true;T\\\n={v}; {n} $T", "true; T={v}; {n} $T"),
+            # ANSI-C ``$'…'``: bash decodes ``\x3b`` to ``;`` inside the ``bash -c`` / ``eval``
+            # payload, so the glued ``;T=`` appears only after the walk decodes that nested
+            # frame; each decoded child seeds its own padded reading.
+            ("bash -c $'true\\x3bT={v}; {n} $T'", "bash -c $'true\\x3b T={v}; {n} $T'"),
+            ("eval $'true\\x3bT={v};{n} $T'", "eval $'true\\x3b T={v};{n} $T'"),
+        ],
+    )
+    def test_a_fold_or_decode_exposed_glued_mint_denies_like_its_spaced_twin(
+        self, glued: str, spaced: str
+    ) -> None:
+        """A glued separator the shell exposes only AFTER folding a continuation or decoding
+        an ANSI-C ``$'\\x3b'`` refuses like its spaced twin -- the same glued-separator gap
+        surfacing after the tokenizer's own fold/decode. Red on b14e1dcf84 (the pad gate read
+        the RAW text, so these were ALLOWED); green here. The spaced twins already refuse on
+        main and stay refused, an unchanged control that the fix touches only the glued form.
+        """
+        g = glued.format(n=self.NAME, v=self.VERB)
+        s = spaced.format(n=self.NAME, v=self.VERB)
+        gv, sv = security.is_denied(g), security.is_denied(s)
+        assert sv is not None and self.MINT_RULE in sv, (s, sv)  # unchanged control
+        assert gv is not None and self.MINT_RULE in gv, (g, gv)  # was ALLOW on b14e1dcf84
+
+    def test_a_pipe_puts_the_assignment_in_a_subshell_so_it_is_left_alone(self) -> None:
+        """``|`` is NOT a same-shell separator: the binding dies with the subshell.
+
+        ``true|T=token; kirocrew $T`` runs ``T=token`` in the pipe's subshell, so the
+        later ``$T`` in the parent is empty and no mint forms. The pad leaves a glued
+        pipe untouched, exactly as on main.
+        """
+        assert security.is_denied(f"true|T={self.VERB}; {self.NAME} $T") is None
+
+    def test_a_separator_inside_a_comment_or_heredoc_body_is_data(self) -> None:
+        """A separator the shell never executes must not be padded into a mint.
+
+        ``read_commands`` excludes a ``#`` comment tail and a here-document body, so a
+        benign command whose only glued separator lives inside the comment or the body
+        stays allowed, as on main. These are the false positives a raw rewrite introduced.
+        """
+        name, verb = self.NAME, self.VERB
+        assert security.is_denied(f"echo hi #;T={verb}; {name} $T") is None
+        assert security.is_denied(f"cat <<E\nx;T={verb}; {name} $T\nE") is None
+        assert security.is_denied(f"cat <<'E'\nx;T={verb}; {name} $T\nE") is None
+        assert security.is_denied(f"echo hi #;T={verb}") is None
+
+    @pytest.mark.parametrize(
+        "glued, spaced",
+        [
+            ("true ;T={v}; {n} $T", "true ; T={v}; {n} $T"),
+            ("cd /x &&T={v}; {n} $T", "cd /x && T={v}; {n} $T"),
+            ("(true);T={v}; {n} $T", "(true); T={v}; {n} $T"),
+            ("true\t;T={v}; {n} $T", "true\t; T={v}; {n} $T"),
+            ("true\\ ;T={v}; {n} $T", "true\\ ; T={v}; {n} $T"),
+        ],
+    )
+    def test_right_gluing_alone_hides_the_assignment(self, glued: str, spaced: str) -> None:
+        """Left context (space, tab, ``)``, escaped space) does not matter: only right-gluing hides it.
+
+        ``;T=token`` is one shlex token whatever precedes the ``;``, so the glued row
+        must refuse exactly as its spaced twin, which main already refuses.
+        """
+        g = glued.format(n=self.NAME, v=self.VERB)
+        s = spaced.format(n=self.NAME, v=self.VERB)
+        gv, sv = security.is_denied(g), security.is_denied(s)
+        assert sv is not None, s
+        assert gv is not None and self.MINT_RULE in gv, (g, gv)
+
+    @pytest.mark.parametrize(
+        "command, rule",
+        [
+            ("python3 < src/kiro_crew/cli.py;T=1", "credential-exfil-kirocrew-token"),
+            ("python3 < src/kiro_crew/cli.py&&T=1", "credential-exfil-kirocrew-token"),
+            ("python3 < src/kiro_crew/cli.py&T=1", "credential-exfil-kirocrew-token"),
+            ("RSYNC_RSH='ssh localhost' sh -c 'rsync host:/x .'&&T=1", "sandbox-escape-ssh-self"),
+            ('pkill -f "$a";a=kirocrew', "self-protection-kill"),
+        ],
+    )
+    def test_padding_adds_a_reading_and_drops_no_refusal_main_makes(
+        self, command: str, rule: str
+    ) -> None:
+        """The pad is a SECOND reading unioned with the as-written one; it never subtracts.
+
+        A command main refuses, with a glued ``;T=1`` / ``&&T=1`` / ``&T=1`` appended, stays
+        refused -- the as-written reading is byte-identical to main, so the mint, ssh-self
+        and self-kill floors still see the shape in the unsplit word, and the refusal keeps
+        MAIN's rule (the padded reading only adds a rule where the first reading allowed).
+        """
+        verdict = security.is_denied(command)
+        assert verdict is not None, command
+        assert f"rule={rule}" in verdict, (command, verdict)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'cd /w;V=1; bash -c "git log $V"',
+            'make&&DIR=/tmp/x; sh -c "tar tf $DIR"',
+            'git fetch;BR=main; bash -c "git log $BR"',
+        ],
+    )
+    def test_a_benign_git_tar_line_with_a_glued_assignment_stays_allowed(
+        self, command: str
+    ) -> None:
+        """The git/tar self floor pairs its own lowered and cased walks frame for frame.
+
+        The glued-mint padded frame resolves to a different frame sequence across those two
+        passes, which would strand a frame and fail the pairing closed, refusing a benign
+        ``git``/``tar`` line. That floor reads the shared walk without the padded frame (it
+        splits glued separators itself), so these stay allowed as on main.
+        """
+        assert security.is_denied(command) is None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git clone localhost:x;T=1",
+            "git clone localhost:x&&T=1",
+            "git clone localhost:x&T=1",
+        ],
+    )
+    def test_a_real_git_self_dial_with_a_glued_assignment_still_refuses(self, command: str) -> None:
+        """Dropping the padded frame for the git/tar floor does not blind it: its own
+        glued-separator split still refuses a real ``git clone localhost:`` self-dial."""
+        verdict = security.is_denied(command)
+        assert verdict is not None and "rule=sandbox-escape-git-tar-self" in verdict, command
+
+    def test_the_pad_does_not_drop_the_ssh_floor_refusal(self) -> None:
+        """The padded frame must not break the ssh-to-self floor's lowered/cased frame pairing.
+
+        A bound variable before a cased wrapper line (``true;V=1; ...; bash -c "sudo -H s?h
+        local* id"``) makes the padded top frame bind ``V=1``, so the cased walk would gain a frame
+        the lowered walk lacks. The ssh floor pairs its two walks by position and count, so a
+        mismatch would make it read every frame lowered, let ``sudo -H`` swallow ``s?h`` as its
+        option value, and miss the self-dial. The ssh floor reads the shared walk under
+        ``_WALK_NO_GLUE`` (as the git/tar floor does), so the pairing stays balanced and the
+        refusal main makes is kept: the pad never removes a refusal.
+        """
+        cmd = 'true;V=1; bash -c "echo $V"; bash -c "sudo -H s?h local* id"'
+        verdict = security.is_denied(cmd)
+        assert verdict is not None and "rule=sandbox-escape-ssh-self" in verdict, (cmd, verdict)
+
+    def test_the_self_frames_cache_is_keyed_on_the_pad_state(self) -> None:
+        """``_self_frames`` caches per gate call; its key must include ``_WALK_NO_GLUE``.
+
+        The shared walk pads a glued-mint frame when the pad is on and omits it when a floor
+        reads under ``_WALK_NO_GLUE``. Both readings run for one command in a single gate call:
+        the self floor reads with the pad, the ssh and git/tar floors read without it. If the
+        cache key drops the pad state, the first reading's padded frames are served to the
+        second, so an opt-out floor is handed the padded frames it opted out of -- which is how
+        the ssh floor lost a refusal (the extra frame desynced its lowered/cased pairing). This
+        pins the cache itself, apart from the count-mismatch row above.
+        """
+        from kiro_crew.security.call_views import sharing_views
+        from kiro_crew.security.shell_normalizer import _glue
+
+        cmd = 'true&&t=1; bash -c "sudo -h s?h local* id"'  # a glued assignment the pad splits
+
+        def read_both() -> "tuple[int, int]":
+            padded = security._self_token_frames(cmd)  # pad on (the self floor's reading)
+            token = _glue._WALK_NO_GLUE.set(True)
+            try:
+                return len(padded), len(security._self_token_frames(cmd))  # pad off, same call
+            finally:
+                _glue._WALK_NO_GLUE.reset(token)
+
+        n_padded, n_unpadded = sharing_views(read_both)()
+        token = _glue._WALK_NO_GLUE.set(True)
+        try:
+            n_fresh = len(security._self_token_frames(cmd))  # opt-out read, no shared cache
+        finally:
+            _glue._WALK_NO_GLUE.reset(token)
+        assert n_padded > n_unpadded, (n_padded, n_unpadded)  # the pad really adds a frame
+        assert n_unpadded == n_fresh, (n_unpadded, n_fresh)  # opt-out read not served the pad
+
+    def test_the_pad_follows_the_binding_scope(self) -> None:
+        """An assignment that binds where it is used is padded; one trapped in a child is not.
+
+        A ``$( )`` or backtick command substitution, a ``<( )`` process substitution and a
+        ``$(( ))`` arithmetic expansion run in a child whose binding the enclosing command
+        never reads, so a glued separator there is left alone (no false positive). A ``{ }``
+        brace group and a plain ``( )`` subshell both make AND use the binding in their own
+        body, so a glued mint inside either is refused, exactly as its spaced twin already is.
+        """
+        name, verb = self.NAME, self.VERB
+        # child scope: the binding never reaches where the verb reads it -> allowed
+        assert security.is_denied(f"unset T; echo $(true;T={verb}); {name} $T") is None
+        assert security.is_denied(f"echo $(true;T={verb}); {name} $T") is None
+        assert security.is_denied(f"( $(true;T={verb}) ); {name} $T") is None
+        assert security.is_denied(f"(T={verb}); {name} $T") is None
+        assert security.is_denied(f"unset T; `true;T={verb}`; {name} $T") is None
+        assert security.is_denied(f"cat <(true;T={verb}); {name} $T") is None
+        # binding scope: the body makes and uses the binding -> refused (spaced twin too)
+        assert security.is_denied(f"unset T; {{ true;T={verb}; }}; {name} $T") is not None
+        assert security.is_denied(f"(true;T={verb}; {name} $T)") is not None
+        assert security.is_denied(f"(true; T={verb}; {name} $T)") is not None
+        assert security.is_denied(f"(true);T={verb}; {name} $T") is not None
+        # a ( inside a ${...} parameter expansion is a LITERAL, not a subshell, so the
+        # real assignment right after the } binds and the glued mint is refused
+        assert security.is_denied(f"echo ${{x:-(}};T={verb}; {name} $T") is not None
+        assert security.is_denied(f"echo ${{x/(/y}};T={verb}; {name} $T") is not None
+
+    def test_a_quoted_separator_before_a_fake_assignment_is_data(self) -> None:
+        """A ``;`` inside quotes is never a separator, so the quoted target is unsplit."""
+        tokens = security._self_tokens(f"pkill -f '[;]*{self.NAME}'")
+        assert f"[;]*{self.NAME}" in tokens, tokens
+        assert security.is_denied("pkill -f '[;]*othername'") is None
+        assert security.is_denied(f"echo 'a;T={self.VERB}' b") is None
+        assert security.is_denied(f"echo 'true;T={self.VERB}; {self.NAME} $T'") is None
+
+    def test_the_doctor_row_stays_allowed(self) -> None:
+        """A glued separator before a benign command is not a mint and stays allowed."""
+        assert security.is_denied(f"true;{self.NAME} doctor") is None
+        assert security.is_denied(f"{self.NAME} doctor") is None
+
+    def test_a_bare_separator_not_before_an_assignment_keeps_main_reading(self) -> None:
+        """The four rows a raw-rewrite lost: the glued ``;`` is not before ``NAME=``.
+
+        Each row's glued separator is followed by a command word, not an assignment,
+        so it is left glued and the git/tar and ssh self floors read it as on main.
+        """
+        assert security.is_denied(f"git grep x -- '*'; ls /w/{self.NAME}") is not None
+        ssh_rows = [
+            'eval "$(echo \'s"s"h\') localhost"; echo "$(cat "a\'b")"',
+            'eval "$(echo \'s"s"h\') localhost"; f "$(cat \'a"b)"',
+            'eval "$(echo \'s"s"h\') localhost"; true "$(echo \'a"b\')"',
+        ]
+        for row in ssh_rows:
+            assert security.is_denied(row) is not None, row
+
+    def test_the_glued_prefilter_anchor_keeps_the_same_matches(self) -> None:
+        """The ``(?<![;&|])`` anchor that stops the quadratic backtracking matches EXACTLY the
+        strings the pre-anchor pattern did -- a run is still a run, read once from its start --
+        so the pad's seed decisions are unchanged. Asserted byte-for-byte over a broad set of
+        shapes, not timed."""
+        import re
+
+        from kiro_crew.security import shell_normalizer_glue as glue
+
+        pre_anchor = re.compile(r"[;&|]+[A-Za-z_][A-Za-z0-9_]*\+?=")
+        n, v = self.NAME, self.VERB
+        seps = [";", ";;", ";;;", "&&", "||", "&", "|", "|&", ";&", "&;", "|;&", "&&||;"]
+        names = ["T", "P", "x_1", "_a", "ABC"]
+        tails = ["=" + v, "+=" + v, "=$(echo " + v + ")", " = " + v, "x", ""]
+        lefts = ["", "true", "true ", "(true)", "echo hi #", "a=b", "cat <<E"]
+        rows = [
+            f"{left}{sep}{name}{tail}; {n} $T"
+            for left in lefts
+            for sep in seps
+            for name in names
+            for tail in tails
+        ]
+        rows += [";" * k for k in (1, 2, 5, 50, 500)]
+        rows += ["&|" * 7, "echo 'a;T=x' b", f"{n} doctor", "ls -la", ""]
+        for row in rows:
+            assert bool(pre_anchor.search(row)) == bool(
+                glue._GLUED_ASSIGN_PREFILTER.search(row)
+            ), row
+
+    def test_the_glued_prefilter_does_not_backtrack_on_a_separator_run(self) -> None:
+        """The prefilter stays linear on a long run of ``;``/``&``/``|``. Without the anchor the
+        greedy ``[;&|]+`` restarted at every offset and backtracked through the rest -- quadratic,
+        ~1.6 s on a 20 KB run inside the SYNCHRONOUS deny gate, and the per-decoded-child pass
+        multiplied it per nesting level. The cost is in the C regex engine, which the gate's usual
+        Python-instruction linear-work pin cannot observe, so this is a wall-clock bound. It is
+        robust where a doubling ratio is not: the anchored prefilter is ~0.0004 s against the 0.25 s
+        ceiling (a ~600x margin), so runner noise and coverage tracing cannot cross it, while the
+        quadratic (~1.6 s) does."""
+        import time
+
+        from kiro_crew.security import is_denied
+        from kiro_crew.security import shell_normalizer_glue as glue
+        from kiro_crew.security.paths import MAX_SCANNABLE_COMMAND_CHARS
+
+        # The deterministic guard: the anchor must be present. A revert to the greedy
+        # ``[;&|]+`` restores the quadratic, and this assert fails without any timing.
+        assert glue._GLUED_ASSIGN_PREFILTER.pattern.startswith(
+            "(?<![;&|])"
+        ), glue._GLUED_ASSIGN_PREFILTER.pattern
+        # The wall-clock pins below confirm the cost directly. They are deliberate duration
+        # bounds (the backtracking lives in the C regex engine, invisible to a Python-instruction
+        # linear-work pin); the ~600x margin between the anchored ~0.0004 s and the 0.25 s ceiling
+        # is why runner noise and coverage tracing cannot cross them, unlike a tight doubling ratio.
+        for run in (";" * MAX_SCANNABLE_COMMAND_CHARS, "&|" * (MAX_SCANNABLE_COMMAND_CHARS // 2)):
+            start = time.perf_counter()
+            glue._GLUED_ASSIGN_PREFILTER.search(run)
+            assert (  # flake-ok: deliberate C-regex backtracking bound, ~600x margin (0.0004s vs 0.25s)
+                time.perf_counter() - start < 0.25
+            ), "glued prefilter backtracking regressed"
+        # The nested eval payload exercises the per-decoded-child pass; a generous ceiling well
+        # under the 25 s loop-stall budget catches the ~4.5 s quadratic while the ~0.14 s anchored
+        # walk passes even under coverage tracing.
+        nested = "eval \"bash -c '" + ";" * (MAX_SCANNABLE_COMMAND_CHARS // 2) + "'\""
+        start = time.perf_counter()
+        is_denied(nested)
+        assert (  # flake-ok: deliberate per-child backtracking bound, ~14x margin (0.14s vs 2.0s)
+            time.perf_counter() - start < 2.0
+        ), "nested-payload glued prefilter cost regressed"
+
+    @pytest.mark.parametrize(
+        "glued, spaced",
+        [
+            ("T=doctor; (true;T=token); kirocrew $T", "T=doctor; (true; T=token); kirocrew $T"),
+            (
+                "T=doctor; true;T=token printf ok; kirocrew $T",
+                "T=doctor; true; T=token printf ok; kirocrew $T",
+            ),
+            (
+                "T=doctor; cat <<EOF\neof\ntrue;T=token\nEOF\nkirocrew $T",
+                "T=doctor; cat <<EOF\neof\ntrue; T=token\nEOF\nkirocrew $T",
+            ),
+        ],
+    )
+    def test_a_rebound_mint_denies_like_its_spaced_twin(self, glued: str, spaced: str) -> None:
+        """Three glued forms a reviewer read as newly-refused benign diagnostics. Their SPACED
+        twins are ALREADY refused on main -- a subshell rebind, a command-local rebind, and a
+        here-document body that main's flat resolver over-approximates -- so the PR brings the
+        glued spelling to that same verdict; it invents no new refusal class. Precise subshell /
+        here-document scoping is a main-resolver change, outside this fix, and the here-document
+        body stays the named residual. These are the head column of the glued/spaced table."""
+        gv, sv = security.is_denied(glued), security.is_denied(spaced)
+        assert sv is not None and self.MINT_RULE in sv, (spaced, sv)
+        assert gv is not None and self.MINT_RULE in gv, (glued, gv)
