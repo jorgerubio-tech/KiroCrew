@@ -697,23 +697,27 @@ def _write_bytes(self: ArtifactStore, path: Path, data: bytes) -> None:
     _write_tmp_then_publish(resolved, lambda fh: fh.write(data), "wb", opener=opener)
 
 
-def _prune_versions(self: ArtifactStore, slug: str) -> None:
+def _prune_versions(self: ArtifactStore, slug: str) -> int:
+    """Drop versions past :data:`MAX_VERSIONS`, oldest first; return how many went."""
     versions_dir = self._artifact_dir(slug) / "versions"
     if not versions_dir.exists():
-        return
+        return 0
     files: _List[tuple[int, Path]] = []
     for f in versions_dir.iterdir():
         m = _VERSION_FILE_RE.match(f.name)
         if m:
             files.append((int(m.group(1)), f))
     if len(files) <= MAX_VERSIONS:
-        return
+        return 0
     files.sort(key=lambda t: t[0])
+    pruned = 0
     for _v, f in files[: len(files) - MAX_VERSIONS]:
         try:
             f.unlink()
+            pruned += 1
         except OSError as exc:
             logger.warning("prune failed for %s: %s", f, exc)
+    return pruned
 
 
 def _iter_meta_paths(self: ArtifactStore) -> Iterator[Path]:

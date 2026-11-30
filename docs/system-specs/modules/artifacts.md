@@ -1949,6 +1949,60 @@ free ends is a plain line or arrow. `jsonCanvas.ts` reads and writes the format:
   Editing that edge writes its endpoints, sides, arrows and route together in
   model orientation. Undo restores the original source values. A canvas created
   in Kiro with no source uses the ordinary JSON Canvas writer above.
+- An image is a JSON Canvas `file` node: `file` is the path relative to the
+  canvas, with added fields `shape: "image"` and `alt`, and no colour or text. A
+  `file` node whose path ends in `.png`, `.jpg`, `.jpeg`, `.webp` or `.gif` reads as
+  an image even without `shape`; any other `file` node stays a foreign slot. The
+  editor resizes an image with its aspect ratio kept (`canvasImages.ts`). A new image
+  fits within 480 × 360 without enlargement, except that a smaller side below 24
+  raises both sides with one scale; a long screenshot can exceed the fit box. Reading
+  a stored image with a positive side below 24 likewise raises both sides uniformly.
+  An image
+  whose file cannot be served draws a placeholder at the same size with the file
+  name, and its stored `file` is never rewritten, so the picture returns when the
+  file does. `CanvasEditor` takes an `imageSrc(file)` resolver for the address; with
+  none, every image draws as the placeholder.
+- **Pictures of a store-owned canvas** live in `<slug>/assets/<sha256>.<ext>`
+  (`artifacts_canvas_assets.py`), and the document names one as
+  `assets/<sha256>.<ext>`. The name is the hash of the bytes, so the same picture
+  added twice is one file, and a name is never rewritten, so an old version keeps its
+  picture. Only PNG, JPEG, WebP and GIF are taken, found from the bytes and not from
+  what the caller declared, up to 10 MiB each; SVG and BMP are refused.
+  - `POST /api/artifacts/{slug}/assets` takes the raw bytes and answers
+    `{name, file, mime, width, height}`. It needs the owner dashboard or the internal
+    transport, refuses a restricted session, reads at most the limit (a declared length
+    over it is refused before any read, an undeclared one is cut at the limit), and is
+    audited as `canvas_asset_upload`. It answers 400 for a file that is not an allowed
+    picture or an artifact that is not a store-owned canvas (a canvas linked to a file
+    holds none yet), 404 for an unknown slug and 413 for an oversized body.
+  - `GET /api/artifacts/{slug}/assets/{name}` serves one, with the type from its name's
+    extension, `nosniff` and a long private cache. A name that is not exactly a stored
+    asset's form is a 404 before the filesystem is touched; the read is the same
+    no-follow, store-contained read an image artifact's sidecar uses.
+  - A picture is deleted only by `sweep_canvas_assets`, which runs when saving a
+    canvas pruned a version past `MAX_VERSIONS`. It keeps every picture the current
+    document or a kept version names, and any younger than 24 hours, so a picture
+    uploaded just before its canvas is saved is not collected. Deleting the artifact
+    removes the folder with it.
+  - On the page, a picture arrives by the dock's **Add image** button, a drop or a
+    paste. It is uploaded first and added as one undo step only once stored, so a
+    failed upload leaves the board unchanged and shows the server's reason in a
+    dismissable `ErrorNotice` with the agent hand-off; a file refused before upload (its
+    type or size) gets a plain note instead. A canvas that can store pictures takes a
+    paste through the paste event, not the key press, since a handled key press stops
+    the browser sending one. A picture has no text, so Enter and a double-click leave
+    it selected rather than editing it. Keyboard copy and cut write a board marker
+    through the browser's clipboard event, replacing an older system picture only
+    when a selection was copied. The marker takes precedence over image files on
+    paste; an outside picture copied afterwards has no marker and uploads normally.
+    Menu Copy clears the system clipboard with a best-effort text write, which the
+    browser can deny. Text inputs and read-only canvases keep native clipboard events.
+  - The board's own copy remembers the canvas it came from (`CanvasEditor`'s
+    `documentId`, the slug). Pasted into another canvas it leaves out its pictures and
+    every connector that joined one (`clipForCanvas`), since their `assets/` paths name
+    files only the source canvas holds; a copy of only pictures pastes nothing there.
+    So a picture cut on one canvas and pasted into another is dropped. An editor with
+    no `documentId` treats every paste as its own.
 - A document that is not a JSON Canvas object at all is reported as unreadable.
 
 - **Created with its kind named.** The Artifacts page's **New canvas** stores an

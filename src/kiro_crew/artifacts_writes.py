@@ -739,7 +739,10 @@ def update(
         self._write_meta(art)
         if self._is_live_pointer(art):
             art.content_token = None
-        self._prune_versions(slug)
+        # A canvas's pictures are collected only when a version that may have named
+        # one is gone: the sweep reads every kept document.
+        if self._prune_versions(slug):
+            self._sweep_canvas_assets_locked(slug)
         logger.info(
             "artifact updated: slug=%s version=%s changed_content=%s snapshot=%s",
             slug,

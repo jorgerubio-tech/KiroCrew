@@ -10,6 +10,9 @@
 import { boundsOf, newId, type Canvas, type Connector, type Pt, type Shape } from './canvasModel'
 import { joins } from './connectorEnds'
 
+/** Marks the tab's board selection on the system clipboard without exporting its contents. */
+export const CANVAS_CLIPBOARD_TYPE = 'application/x-kirocrew-canvas'
+
 export type Restack = 'front' | 'forward' | 'backward' | 'back'
 
 /** The canvas with the shapes in *ids* moved in the stacking order, keeping their order among themselves. */
@@ -82,4 +85,20 @@ export function pasteClip(b: Canvas, clip: CanvasClip, at?: Pt): { canvas: Canva
   const connectors = clip.connectors.map(c => ({ ...c, id: newId('c'), from: idMap.get(c.from!)!, to: idMap.get(c.to!)!, route: c.route?.map(p => ({ x: p.x + dx, y: p.y + dy })) }))
     .map(c => (c.route ? c : (({ route: _r, ...rest }) => { void _r; return rest })(c)))
   return { canvas: { ...b, shapes: [...b.shapes, ...shapes], connectors: [...b.connectors, ...connectors] }, ids: shapes.map(s => s.id) }
+}
+
+/**
+ * What of *clip*, copied on canvas *from*, a paste into canvas *to* can take, or
+ * null when nothing is left. Into the canvas it came from (or where *to* is not
+ * known) that is all of it. Into another canvas it leaves out the pictures, whose
+ * `file` names an asset only the source canvas stores, and every connector that
+ * joined one, so a cut picture pasted into another canvas is dropped.
+ */
+export function clipForCanvas(clip: CanvasClip, from: string | undefined, to: string | undefined): CanvasClip | null {
+  if (to === undefined || from === to) return clip
+  const shapes = clip.shapes.filter(s => s.kind !== 'image')
+  if (!shapes.length) return null
+  if (shapes.length === clip.shapes.length) return clip
+  const ids = new Set(shapes.map(s => s.id))
+  return { shapes, connectors: clip.connectors.filter(c => joins(c, ids)) }
 }

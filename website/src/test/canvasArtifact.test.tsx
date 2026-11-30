@@ -722,6 +722,13 @@ describe('New canvas on the Artifacts page', () => {
 })
 
 describe('a canvas in the chat side panel', () => {
+  it('shows a stored picture from its canvas', () => {
+    const file = `assets/${'b'.repeat(64)}.png`
+    const pic = { id: 'p', kind: 'image' as const, x: 0, y: 0, w: 100, h: 80, text: '', color: 'white', file, alt: 'Shot' }
+    render(wrap(<CanvasPanelView content={serializeCanvas({ ...withShapes(0), shapes: [pic] })} heightStyle={{ height: 400 }} slug="my-board" />))
+    expect(screen.getByAltText('Shot')).toHaveAttribute('src', `/api/artifacts/my-board/${file}`)
+  })
+
   it('draws the canvas read-only, and a document that is not one offers the agent', () => {
     const { unmount } = render(wrap(<CanvasPanelView content={serializeCanvas(withShapes(2))} heightStyle={{ height: 400 }} />))
     expect(screen.getByTestId('canvas-panel-view')).toBeTruthy()
