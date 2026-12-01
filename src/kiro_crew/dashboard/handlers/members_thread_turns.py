@@ -171,6 +171,7 @@ async def api_member_fresh_start(request: web.Request) -> web.Response:
     Same gates as the chat open: app tokens get 404, and the owner's dashboard
     or a team Crew teammate on a person-created Bot passes.
     """
+    from kiro_crew import crew_pause
     from kiro_crew.dashboard import chat_handlers as ch
     from kiro_crew.dashboard.chat_runner import _answer_slash_without_channel
 
@@ -271,6 +272,15 @@ async def api_member_fresh_start(request: web.Request) -> web.Response:
     reset_persisted = False
     if cleared:
         _drop_queue_entries(state, slot, written_held)
+        if crew_pause.root_paused(name):
+            # The Bot stays paused, but Resume must not continue its own stopped
+            # turn on the conversation just dropped; its workers keep theirs.
+            try:
+                await asyncio.to_thread(crew_pause.release, name)
+            except OSError:
+                logger.warning(
+                    "fresh-start of %r kept its paused turn for Resume", slug, exc_info=True
+                )
         # Durable fold so the "earlier conversation" boundary survives a reload:
         # the roster projection carries `reset_at`, which `GET /api/members`
         # serves back to the page that otherwise only holds it in React state.

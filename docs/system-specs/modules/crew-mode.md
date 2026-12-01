@@ -1914,6 +1914,68 @@ not retried for that fault: the conversation is already cleared and only the rec
 missing. A refused press shows a notice by cause:
 `slot_queue_pending` says to wait, `turn_in_flight` says to stop the turn first.
 
+**Pause.** A Bot's pause IS conductor mode's Pause all with the Bot's own pinned
+thread as the root: one record in `crew_pause.py`, no store of its own
+(decision 2026-12-01). A quiet **Pause** pill sits beside Fresh start in the
+Profile card head (`CrewBotPauseControl.tsx`), in the same pill grammar, for a Bot
+this gateway holds (none while the slug's thread belongs to another crew), shown to
+the owner only, as Make a copy is: the routes are owner-only, so a teammate's card
+draws no pill or paused line and its pause read does not start (the Sessions tab's
+worker list still reads the same route). Pressing
+it opens the page's themed confirm, which says it stops the Bot's current turn and
+the N running workers now (N from the worker-list read for the thread), that its
+Heartbeat, check-ins and own schedules skip and messages wait until Resume, and
+what is not held: a scheduled run already going, a schedule that runs several agents
+in turn, and chats that run the Bot elsewhere. A thread not open yet is opened first
+with `POST /api/members/{slug}/thread`; the pill then calls
+`POST /api/chat/slots/{key}/crew-workers/pause` for the returned key. While paused
+the head reads **Paused** with a **Resume** pill (`.../resume`), one pill whose word
+changes; the state is the worker-list query's `paused`, re-read after each press,
+and a failure renders through `ErrorNotice` under the pills. A failed read whose last
+answer did not say paused offers no pill and says the state could not be checked;
+the read polls again on its own. The Schedules tab shows one muted line above its lists while
+the root's own pause stands (`useBotPaused`: the answer's `paused` less one with
+`root_released`, as `crew_pause.root_paused` reads it; the head keeps Resume while
+a resumed Bot still holds a worker), and each schedule the pause skips
+(`CrewScheduleList`'s `botPaused`: a listed job whose agent sequence does not run
+several agents; a script or command job ignores its sequence) reads **Paused**
+with no next run and is never Up next; a running one keeps **Running**.
+The Bots page row (`CrewmateRowBody`, roster and switcher) shows a **Paused** chip
+where the Stopped chip sits, from the row's `paused: true` (`GET /api/members`, in
+memory, omitted otherwise). The notice row Pause writes on the thread carries
+`meta.bot`, and its fallback text (for a linked channel's mirror and SSE readers)
+says "You paused this bot ... Resume from its profile."; `CrewPausedNoticeCard`
+draws the Bot string from that meta wherever notice rows are drawn. The Bot's own
+chat draws none (`isCrewmateChatRow`, decision 2026-10-09 "the crewmate chat draws messages
+only"), so there the card head and the roster chip say it is paused. Each
+`crew_paused` refusal on a Bot's chat or one of its workers names the Bot's profile
+instead of the Board (`bot_pause.paused_text`).
+
+What it holds, beyond the conductor mode hold (the turn and every running worker at
+every depth stopped with the Stop mechanism, a turn waiting on the person left as it
+is, sends queued, no new session): the Bot's thread is held by its own slot mode
+(`crew_pause.slot_is_pause_root`, the `mode == "member"` rule of
+`crew_mode._row_is_mate_root`), never by the memory-only `known_mate_roots()`, so a
+restart does not free it -- in `crew_pause.holds_slot`, the session-create refusal
+and the paused-root Continue refusal. Hidden wakes wait: `mate_thread_wakes._flush`
+takes nothing while the thread is held (`wake_held`), a goal-setup nudge waits on
+the same hold (`goal_setup`), `mate_welcome.dispatch_hidden_turn` starts nothing, an
+app's wake answers `QUEUED`, and Resume of a Bot root schedules its flush. Its
+Heartbeat and goal check-ins record `skipped: the Bot is paused`
+(`goal_reminder.fire`), and a schedule that runs as this Bot alone skips too,
+leaving its last outcome and failure count as they were (`learn-cron-dashboard`);
+nothing skipped is run on Resume. When the thread open rebinds a paused Bot to a
+new thread key, the pause record moves to the new key in the same step
+(`crew_pause.rename_root`), and the old
+thread's stopped turn is not continued there. A move that fails writes the old
+binding back and fails the open (`member_binding_write_failed`), so the pause still
+stands on the bound thread and the next open retries the move. A Fresh start that
+clears a paused Bot's thread drops the Bot's own stopped turn from what Resume
+continues (`crew_pause.release`), so Resume starts no turn on the cleared
+conversation; its stopped workers are still continued. A restart keeps the
+record, the queued messages and the owed turns, and drops the worker reports, app
+wakes and notes that waited in memory, as after a Stop.
+
 A Bot created on the New Bot card owes a goal welcome (`kind: "goal"`).
 Its first turn runs the same once-only claim, emptiness and busy checks and the
 same "no transcript row" dispatch, with the hidden kickoff
@@ -3377,7 +3439,8 @@ draft guard, so a veto neither remounts the card nor loses its pushed form.
   minutes; a newer save, of that goal or another, replaces a waiting nudge).
   After a person's Stop in the thread it waits for the next turn that starts in
   the thread to end (`mate_thread_wakes.stop_held`), like the thread's other
-  wakes, and the ten minutes start again when that turn ends the hold.
+  wakes, and the ten minutes start again when that turn ends the hold. While
+  the Bot is paused it waits the same way until Resume (`wake_held`).
   It names the goal that changed by number and id, lists every goal, and asks
   the Bot to say back that goal in a sentence. A goal set on a `crewmate.goal`
   card already answered the Heartbeat on its checkbox (the record's
