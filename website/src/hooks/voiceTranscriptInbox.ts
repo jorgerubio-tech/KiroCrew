@@ -38,6 +38,8 @@
  * that slot's persisted draft; a pane: drop) then decides.
  */
 
+import { registerModuleStateReset } from '../lib/moduleStateReset'
+
 /** A transcription request in flight. */
 export interface PendingTranscription {
   id: number
@@ -160,6 +162,12 @@ function hold(result: TranscriptResult): void {
 
 /** True while `flushHeld` is handing results over; see `deliveringHeld`. */
 let flushing = false
+
+registerModuleStateReset(() => {
+  held.length = 0
+  inFlight = null
+  failed = null
+})
 
 /** Try every held result against the live subscribers; keep what still has no home. */
 function flushHeld(releaseBusy: boolean): void {

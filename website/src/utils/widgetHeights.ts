@@ -21,6 +21,7 @@
 // so they survive); the artifacts thumbnail lays out at a fixed base width and
 // uses its own.
 import { safeSetItem } from './safeStorage'
+import { registerModuleStateReset } from '../lib/moduleStateReset'
 
 // localStorage key — a storage identifier, never rendered.
 const CACHE_KEY = 'mc-widget-heights'
@@ -44,6 +45,11 @@ const cache: Map<string, number> = (() => {
 })()
 
 let persistTimer: ReturnType<typeof setTimeout> | null = null
+registerModuleStateReset(() => {
+  if (persistTimer) clearTimeout(persistTimer)
+  persistTimer = null
+  cache.clear()
+})
 
 function persist(): void {
   try {

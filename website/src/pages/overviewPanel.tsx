@@ -24,6 +24,7 @@
  */
 import type { ComponentType } from 'react'
 import { reportSeamCollision } from '../apps/seamCollision'
+import { registerModuleStateReset } from '../lib/moduleStateReset'
 
 export interface OverviewPanel {
   /** Stable key, used for the ErrorBoundary scope and the collision message. */
@@ -37,6 +38,7 @@ export interface OverviewPanel {
 }
 
 let OVERVIEW_PANEL: OverviewPanel | null = null
+registerModuleStateReset(() => { OVERVIEW_PANEL = null })
 
 /**
  * Claim the overview panel slot. First registration wins; a second one is a

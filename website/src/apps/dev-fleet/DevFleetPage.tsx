@@ -44,6 +44,7 @@ import {
 } from './DevFleetPageRow'
 import { DevFleetPruneReview, DevFleetPruneProgress } from './DevFleetPagePrune'
 import { DevFleetPageNotices } from './DevFleetPageNotices'
+import { registerModuleStateReset } from '../../lib/moduleStateReset'
 export { gatewayRecovered, pruneVerdictLabel, PRUNE_STATUS_META } from './devFleetPageModel'
 /* ─── Notification helper (replaces useNotify) ─── */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -70,6 +71,7 @@ export function __resetDevFleetNoticesForTests(): void {
   _lastActionError = null
   persistDismissedUndoKey(null)
 }
+registerModuleStateReset(__resetDevFleetNoticesForTests)
 let _toastSeq = 1
 
 function notify(msg: string, opts?: { type?: 'success' | 'error' | 'info' }) {

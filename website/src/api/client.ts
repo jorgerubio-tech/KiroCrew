@@ -94,6 +94,7 @@ import { createAutoResearchEndpoints } from './client/autoResearch'
 import { createBrowserLiveEndpoints } from './client/browserLive'
 import { createSharedCrewEndpoints } from './client/sharedCrew'
 import type { DecisionsConsentData } from './client/decisions'
+import { registerModuleStateReset } from '../lib/moduleStateReset'
 
 export type { TunnelStatus } from './client/system'
 export type { WakaTimeStatsEntry, WakaTimeStats, WakaTimeOauthStatus } from './client/telemetry'
@@ -449,6 +450,7 @@ export function __resetAuthRecoveryStateForTests(): void {
     document.getElementById('mc-session-expired')?.remove()
   }
 }
+registerModuleStateReset(__resetAuthRecoveryStateForTests)
 
 /**
  * Exchange a pasted token for a session cookie WITHOUT leaving the page.

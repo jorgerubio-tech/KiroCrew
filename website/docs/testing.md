@@ -442,6 +442,18 @@ says why): run `python -m pytest -n0 test/test_flake_pattern_ratchet.py` before 
   in `beforeEach` or the test, never in `beforeAll` or at module level. Globals are
   not restored, so undo your own `vi.stubGlobal`. A test that reads storage an earlier test wrote fails here; the one
   file that still does is listed in `STORAGE_CARRYOVER_FILES` until it is fixed.
+- **Module state starts fresh in every test.** A module that keeps state at module
+  level (a cache, a queue, a latch) exports a `__reset…ForTests` seam and registers it
+  with `registerModuleStateReset` from `src/lib/moduleStateReset.ts` when it loads.
+  `integration/setup.ts` runs every registered reset before each test, so a test that
+  needs such state sets it up in its own `beforeEach` or body, never in `beforeAll`.
+  `src/lib/moduleStateReset.test.ts` fails when a seam in `src/` is not registered. A
+  seam that undoes what the module sets up at load is listed there instead, and only
+  the tests that need it call it. The shared Redux store (`src/store`) registers one
+  too, so every slice starts at its initial state. `src/lib/moduleStateCaches.test.ts`
+  fails when a module gains a module-level `let`, `Map`, `Set` or array it changes
+  and registers no reset; `src/lib/moduleStateCacheBaseline.json` lists the ones that
+  predate it and only shrinks.
 - **No absolute time budget under `--coverage`.** Instrumentation multiplies every
   executed line, so `expect(elapsed).toBeLessThan(N)` measures the instrumentation and
   the host. Assert the work (calls, items, frames) instead.

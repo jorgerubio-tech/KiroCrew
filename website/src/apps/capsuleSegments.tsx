@@ -23,6 +23,7 @@
  */
 import type { ComponentType } from 'react'
 import { reportSeamCollision } from './seamCollision'
+import { registerModuleStateReset } from '../lib/moduleStateReset'
 
 export interface CapsuleSegment {
   /** Stable key for React reconciliation + de-dup. */
@@ -36,6 +37,7 @@ export interface CapsuleSegment {
 }
 
 const CAPSULE_SEGMENTS: CapsuleSegment[] = []
+registerModuleStateReset(() => { CAPSULE_SEGMENTS.length = 0 })
 
 /**
  * Register one or more readout-capsule segments. A duplicate `id` is ignored and
