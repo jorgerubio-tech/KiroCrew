@@ -2,20 +2,30 @@
 
 A unit is identified by its header, read from disk and accepted only when the id it stores
 folds back to its directory (``_proved_header``, ``_unit_header_object``). The header reads
-(``unit_header_slot``, ``unit_header_created_at``, ``unit_opened_previous``), the listings
+(``unit_header_slot``, ``unit_header_created_at``, ``unit_opened_previous``,
+``unit_opened_session_key``), the listings
 (``unit_ids``, ``unit_dirs``, ``unit_dir_for``, ``unprovable_session_units``) and the slot
 index rest on that proof. The slot index says which session units each slot ran under
 (``session_units_by_slot``, ``session_units_for_slot``); it is cached in ``_slot_index``
 against a fingerprint of the root, and in strict mode a child that holds entries but cannot
 be proved is refused.
+
+A decision that must read the store once (the late-write hand-over, the slot carry's fold
+and its commit check) holds one strict listing for its whole span (:func:`held_listing`):
+inside it :func:`session_units_by_slot` answers with that listing, and each listed session
+unit's header and opening are read at most once, strictly, so no fact of the decision
+rests on a second look at the store or on a read that failed.
 """
 
 from __future__ import annotations
 
 import os
+import stat
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +39,75 @@ from kiro_crew.crew_log.store_segment_reads import (
     read_head,
 )
 from kiro_crew.session_ledger import _store_name, is_link
+
+
+class _HeldListing:
+    """One decision's strict listing, and the headers and openings read under it."""
+
+    __slots__ = ("by_slot", "listed", "headers", "openings")
+
+    def __init__(self, by_slot: "dict[str, tuple[str, ...]]") -> None:
+        self.by_slot = by_slot
+        self.listed = frozenset(unit for units in by_slot.values() for unit in units)
+        self.headers: "dict[str, dict[str, Any]]" = {}
+        self.openings: "dict[str, tuple[bool, dict[str, Any] | None]]" = {}
+
+
+#: The strict listing the running decision holds (:func:`held_listing`), or None outside
+#: one. A context variable, so it is the holding thread's alone.
+_HELD_LISTING: "ContextVar[_HeldListing | None]" = ContextVar("crew_log_held_listing", default=None)
+
+
+@contextmanager
+def held_listing() -> "Iterator[dict[str, tuple[str, ...]]]":
+    """Hold ONE strict slot listing for a decision, and yield it.
+
+    Inside, :func:`session_units_by_slot` (strict or not) answers with this listing and
+    lists nothing, and a listed session unit's header (:func:`_unit_header_object`) and
+    opening (:func:`_opening_data`) are read once and kept: a header that will not prove
+    again, or an opening that will not read, raises ``CrewLogError`` naming the unit
+    instead of answering "cannot prove". So every fact the decision reads is one store's,
+    and a read that failed is never taken as an answer. A session root that does not exist
+    holds no unit, the empty listing; any other failure of the strict listing raises at
+    entry. A nested entry takes a listing of its own and gives the outer one back on exit.
+    Units the listing does not name are read as they are outside.
+    """
+    token = _HELD_LISTING.set(None)
+    try:
+        try:
+            by_slot = session_units_by_slot(strict=True)
+        except FileNotFoundError:
+            by_slot = {}
+        _HELD_LISTING.set(_HeldListing(by_slot))
+        yield by_slot
+    finally:
+        _HELD_LISTING.reset(token)
+
+
+def listing_held(unit_id: str = "") -> bool:
+    """Whether a decision holds a listing here; with *unit_id*, one that names that unit."""
+    held = _HELD_LISTING.get()
+    if held is None:
+        return False
+    return not unit_id or unit_id in held.listed
+
+
+def _held_for(kind: str, unit_id: str) -> "_HeldListing | None":
+    """The held listing when it names session unit *unit_id*, else None."""
+    held = _HELD_LISTING.get()
+    if held is None or kind != KIND_SESSION or unit_id not in held.listed:
+        return None
+    return held
+
+
+def _unread_listed(unit_id: str, what: str) -> CrewLogError:
+    """The refusal for a listed unit whose *what* will not read again under a held listing."""
+    return CrewLogError(
+        f"session crew log {unit_id!r}: its {what} will not read again, so the listing "
+        "this decision holds cannot be relied on",
+        code=CODE_BAD_HEADER,
+        field="id",
+    )
 
 
 def _unit_header_object(kind: str, unit_id: str) -> "dict[str, Any] | None":
@@ -48,8 +127,25 @@ def _unit_header_object(kind: str, unit_id: str) -> "dict[str, Any] | None":
 
     Read-only: it takes no lease and writes nothing. A concurrent append cannot
     change a header, so what it reports stands for as long as that file lives.
+
+    Under a held listing (:func:`held_listing`) a session unit that listing names is read
+    once and its header kept, and one that cannot be proved raises ``CrewLogError``.
     """
     require_kind(kind)
+    held = _held_for(kind, unit_id)
+    if held is None:
+        return _read_unit_header(kind, unit_id)
+    parsed = held.headers.get(unit_id)
+    if parsed is None:
+        parsed = _read_unit_header(kind, unit_id)
+        if parsed is None:
+            raise _unread_listed(unit_id, "header")
+        held.headers[unit_id] = parsed
+    return parsed
+
+
+def _read_unit_header(kind: str, unit_id: str) -> "dict[str, Any] | None":
+    """:func:`_unit_header_object`'s read of the disk."""
     try:
         named = _checked_crew_log_root(kind) / _store_name(unit_id)
         if is_link(named):
@@ -288,7 +384,13 @@ def session_units_by_slot(*, strict: bool = False) -> "dict[str, tuple[str, ...]
     could not be made at all, and a child that cannot be proved while already
     holding entries, are both refused instead of being answered with a listing that
     is quietly short.
+
+    Inside a held listing (:func:`held_listing`) it answers with that listing, whatever
+    *strict* says, and lists nothing.
     """
+    held = _HELD_LISTING.get()
+    if held is not None:
+        return held.by_slot
     try:
         root = _checked_crew_log_root(KIND_SESSION)
     except (CrewLogError, OSError):
@@ -430,11 +532,20 @@ def _unproven_holding_content(root: Path, unproven: "tuple[str, ...]") -> "str |
     published atomically, so a partial one never reaches the name, and a zero-byte
     file "carries no header and no entries". A directory that will not answer at all
     is reported rather than guessed about -- whether it holds entries is exactly what
-    could not be established.
+    could not be established. A child that is not a directory (a stray file such as
+    ``.DS_Store``) cannot hold a unit and is skipped, as is one that is gone; one whose
+    kind cannot be told is reported.
     """
     for name in unproven:
         directory = root / name
         if is_link(directory):
+            return name
+        try:
+            if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                continue
+        except FileNotFoundError:
+            continue
+        except OSError:
             return name
         try:
             segments = [
@@ -661,38 +772,102 @@ def unit_opening(kind: str, unit_id: str) -> "tuple[bool, str | None]":
     stands for as long as the file lives. *previous* is exactly
     :func:`unit_opened_previous`'s answer.
     """
+    landed, data = _opening_data(kind, unit_id)
+    if data is None:
+        return landed, None
+    previous = data.get("previous")
+    if not isinstance(previous, dict):
+        return True, None
+    sid = previous.get("sid")
+    return True, (sid if isinstance(sid, str) and sid else None)
+
+
+def unit_opened_session_key(kind: str, unit_id: str) -> "str | None":
+    """The session key *unit_id*'s own ``session/opened`` says its turns run under.
+
+    The key the opener recorded beside the slot: what a turn of this unit is addressed by
+    (a dashboard tab's effective session key, a channel conversation's own key), and so
+    the spelling a ledger caller in this unit reads and writes under. Read from the same
+    line as :func:`unit_opened_previous`, written once and never rewritten.
+
+    ``""`` when the opening entry landed and records no key: an opener that stated none,
+    or a build from before the field. None is "cannot prove", the refusals
+    :func:`unit_opening` lists, with a second line that has not landed yet among them.
+    """
+    landed, data = _opening_data(kind, unit_id)
+    if data is None:
+        return "" if landed else None
+    key = data.get("session_key")
+    return key if isinstance(key, str) else ""
+
+
+def unit_opened_parent(kind: str, unit_id: str) -> "str | None":
+    """The creator slot *unit_id*'s own ``session/opened`` names as its ``parent``.
+
+    The citation the session tree reads from a unit's head
+    (``session_tree.opened_record``): a parent ``slot`` on the opening entry. Read from
+    the same line as :func:`unit_opened_previous`, written once and never rewritten.
+    ``""`` when the second line landed and names no parent, or is another type; None is
+    "cannot prove", the refusals :func:`unit_opening` lists.
+    """
+    landed, data = _opening_data(kind, unit_id)
+    if data is None:
+        return "" if landed else None
+    parent = data.get("parent")
+    slot = parent.get("slot") if isinstance(parent, dict) else None
+    return slot if isinstance(slot, str) else ""
+
+
+def _opening_data(kind: str, unit_id: str) -> "tuple[bool, dict[str, Any] | None]":
+    """``(landed, data)`` of *unit_id*'s line 2 when it is its ``session/opened``.
+
+    *data* is None when nothing landed (``landed`` False) and when the second line is
+    another type (``landed`` True): :func:`unit_opening`'s two final shapes.
+
+    Under a held listing (:func:`held_listing`) a session unit that listing names is read
+    once and its answer kept, and a read that fails (an ``OSError``, a refused path, a
+    header that does not prove) raises ``CrewLogError``; a proved header with no line 2
+    yet stays ``(False, None)``.
+    """
     require_kind(kind)
+    held = _held_for(kind, unit_id)
+    if held is None:
+        return _read_opening(kind, unit_id, strict=False)
+    known = held.openings.get(unit_id)
+    if known is None:
+        known = _read_opening(kind, unit_id, strict=True)
+        held.openings[unit_id] = known
+    return known
+
+
+def _read_opening(kind: str, unit_id: str, *, strict: bool) -> "tuple[bool, dict[str, Any] | None]":
+    """:func:`_opening_data`'s read of the disk; *strict* raises where a read failed."""
     try:
         named = _checked_crew_log_root(kind) / _store_name(unit_id)
         if is_link(named):
-            return False, None
+            raise OSError(f"{named} is a link")
         directory = crew_log_dir(kind, unit_id)
         if is_link(directory):
-            return False, None
+            raise OSError(f"{directory} is a link")
         segments = [
             (first, child)
             for child in directory.iterdir()
             if (first := _segment_first_seq(child)) is not None
         ]
-    except (CrewLogError, OSError):
-        return False, None
-    if not segments:
-        return False, None
-    segments.sort(key=lambda pair: pair[0])
-    try:
+        if not segments:
+            raise OSError(f"{directory} holds no segment")
+        segments.sort(key=lambda pair: pair[0])
         header, entry, _has_line = read_head(segments[0][1])
-    except OSError:
+        own_id = header.get("id") if header is not None else None
+        if not isinstance(own_id, str) or not own_id or _store_name(own_id) != directory.name:
+            raise OSError(f"{directory}'s header does not prove it")
+    except (CrewLogError, OSError):
+        if strict:
+            raise _unread_listed(unit_id, "opening") from None
         return False, None
-    if header is None or entry is None:
-        return False, None
-    own_id = header.get("id")
-    if not isinstance(own_id, str) or not own_id or _store_name(own_id) != directory.name:
+    if entry is None:
         return False, None
     # Every answer from here on is final: line 2 is written once, right after the header.
     if entry.type != "session/opened":
         return True, None
-    previous = entry.data.get("previous")
-    if not isinstance(previous, dict):
-        return True, None
-    sid = previous.get("sid")
-    return True, (sid if isinstance(sid, str) and sid else None)
+    return True, entry.data
