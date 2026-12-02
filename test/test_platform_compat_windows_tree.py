@@ -1212,3 +1212,68 @@ class TestWindowsDescendantFailureDiagnostics:
                 raise RuntimeError("sensitive-secret")
 
         assert pc._open_process_termination_handle(101, failure=BrokenList()) is None
+
+
+class TestWindowsTreeJobMemberPids:
+    """The members of the Job object an admitted tree keeps, read only while it pins its root."""
+
+    @pytest.fixture
+    def tree(self, monkeypatch):
+        state = pc._PendingWindowsTreeCleanup(8001, (100, 10, None))
+        state.job = 7001
+        monkeypatch.setattr(pc, "IS_WINDOWS", True)
+        monkeypatch.setattr(pc, "_WINDOWS_TREE_ADMISSIONS", {state})
+        return state
+
+    def test_a_complete_read_lists_every_member(self, monkeypatch, tree):
+        reads: list[tuple[int, int]] = []
+
+        def query(job, capacity):
+            reads.append((job, capacity))
+            return 3, [100, 101, 102]
+
+        monkeypatch.setattr(pc, "_query_job_member_pids", query)
+        assert pc.windows_tree_job_member_pids(100) == [100, 101, 102]
+        assert reads == [(7001, pc._JOB_MEMBER_READ_CAPACITY)]
+
+    def test_a_job_larger_than_the_first_buffer_is_read_once_more_at_its_size(
+        self, monkeypatch, tree
+    ):
+        reads: list[int] = []
+        answers = iter([(70, list(range(64))), (70, list(range(70)))])
+
+        def query(_job, capacity):
+            reads.append(capacity)
+            return next(answers)
+
+        monkeypatch.setattr(pc, "_query_job_member_pids", query)
+        assert pc.windows_tree_job_member_pids(100) == list(range(70))
+        assert reads == [pc._JOB_MEMBER_READ_CAPACITY, 70 + pc._JOB_MEMBER_READ_CAPACITY]
+
+    @pytest.mark.parametrize(
+        "answers",
+        [
+            [(70, list(range(64))), (75, list(range(70)))],
+            [None],
+            [(70, list(range(64))), None],
+        ],
+        ids=["still-incomplete", "query-failed", "retry-failed"],
+    )
+    def test_an_incomplete_or_failed_read_is_unknown(self, monkeypatch, tree, answers):
+        replies = iter(answers)
+        monkeypatch.setattr(pc, "_query_job_member_pids", lambda _job, _capacity: next(replies))
+        assert pc.windows_tree_job_member_pids(100) is None
+
+    def test_no_job_no_pin_or_a_retired_tree_names_no_members(self, monkeypatch, tree):
+        monkeypatch.setattr(
+            pc, "_query_job_member_pids", lambda *_a: pytest.fail("no job may be queried")
+        )
+        assert pc.windows_tree_job_member_pids(101) is None
+        tree.job = None
+        assert pc.windows_tree_job_member_pids(100) is None
+        tree.job = 7001
+        tree.retired = True
+        assert pc.windows_tree_job_member_pids(100) is None
+        tree.retired = False
+        tree.handles.clear()
+        assert pc.windows_tree_job_member_pids(100) is None
