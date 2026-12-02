@@ -1107,8 +1107,8 @@ describe('KasLoginGate', () => {
     expect(kasLoginBeginDevice).not.toHaveBeenCalled()
   })
 
-  async function companySsoPollAnswers(code: string) {
-    kasLoginPoll.mockResolvedValue({ status: 'error', code })
+  async function companySsoPollAnswers(code: string, refusal?: { status: number; type?: string }) {
+    kasLoginPoll.mockResolvedValue({ status: 'error', code, ...(refusal ? { refusal } : {}) })
     renderWithProviders(<KasLoginGate />)
     fireEvent.click(await screen.findByRole('button', { name: 'Continue with company SSO' }))
     fireEvent.change(await screen.findByLabelText('Company sign-in URL'), {
@@ -1150,6 +1150,39 @@ describe('KasLoginGate', () => {
     expect(kasLoginBeginDevice).toHaveBeenLastCalledWith('idc', {
       start_url: 'https://acme.awsapps.com/start',
     })
+  })
+
+  it.each([
+    ['profile_lookup_throttled', { status: 400, type: 'ThrottlingException' }, 'profile_lookup_throttled_title'],
+    ['profile_lookup_throttled', { status: 429 }, 'profile_lookup_throttled_title'],
+    ['profile_lookup_failed', { status: 400, type: 'AccessDeniedException' }, 'profile_lookup_refused_title'],
+    ['profile_lookup_failed', { status: 503, type: 'InternalServerException' }, 'profile_lookup_error_title'],
+    ['profile_lookup_failed', { status: 200 }, 'profile_lookup_unreadable_title'],
+  ])(
+    'a profile lookup Kiro answered (%s, %o) has its own headline, the shared sentence and the answer line',
+    async (code, refusal, titleKey) => {
+      await companySsoPollAnswers(code, refusal)
+      const headline = i18next.t(`components.kasLogin.${titleKey}`)
+      const sentence = i18next.t('components.kasLogin.profile_lookup_unfinished_body')
+      expect(await screen.findByRole('heading', { level: 1, name: headline })).toBeInTheDocument()
+      expect(screen.queryByText(i18next.t('components.kasLogin.sign_in_failed'))).not.toBeInTheDocument()
+      const notice = screen.getByTestId('kas-login-problem-detail')
+      expect(notice).toHaveAttribute('role', 'alert')
+      expect(within(notice).getByText(sentence)).toBeInTheDocument()
+      const line = screen.getByTestId('kas-login-problem-refusal').textContent ?? ''
+      expect(line).toContain(String(refusal.status))
+      if ('type' in refusal) expect(line).toContain(refusal.type)
+      else expect(line).not.toMatch(/Exception|undefined/)
+      fireEvent.click(screen.getByRole('button', { name: 'Start over' }))
+      await waitFor(() => expect(kasLoginBeginDevice).toHaveBeenCalledTimes(2))
+    },
+  )
+
+  it('a rate-limited lookup with no answer to show keeps its headline and shows no answer line', async () => {
+    await companySsoPollAnswers('profile_lookup_throttled')
+    const headline = i18next.t('components.kasLogin.profile_lookup_throttled_title')
+    expect(await screen.findByRole('heading', { level: 1, name: headline })).toBeInTheDocument()
+    expect(screen.queryByTestId('kas-login-problem-refusal')).not.toBeInTheDocument()
   })
 
   it('a poll the gateway never answered says the connection dropped, not "Failed to fetch"', async () => {

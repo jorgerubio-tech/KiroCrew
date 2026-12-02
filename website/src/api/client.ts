@@ -112,6 +112,7 @@ export type {
   KasLoginSources,
   KasLoginDeviceSession,
   KasLoginPollResult,
+  KasLoginRefusal,
   KasLoginProfile,
   KasLoginLoopbackSession,
   AgentImportCategory,
