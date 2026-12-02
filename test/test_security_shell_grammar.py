@@ -70,10 +70,146 @@ def _mint_cross_product_rows() -> "list[tuple[str, bool]]":
         ("export T=$(printf token); kirocrew $T", True),  # declarer + mint, unquoted
         ('export "T=$(printf token)"; kirocrew $T', True),  # declarer + mint, quoted word
     ]
+    rows += _whitespace_rows()
+    rows += _nested_quote_rows()
+    rows += _quoted_paren_body_rows()
+    rows += _comment_body_rows()
+    rows += _heredoc_rows()
     seen: "dict[str, bool]" = {}
     for cmd, expect in rows:
         seen.setdefault(cmd, expect)
     return list(seen.items())
+
+
+def _spaced_values(value: str, context: str) -> "list[str]":
+    """*value* with a quoted space before, inside and after it, in each quoting bash keeps
+    as data: double quotes (outside a double-quoted payload, where they would close it),
+    single quotes and a backslash. ``kirocrew $T`` word-splits the space away, so a spaced
+    mint value still mints."""
+    quotes = ["' '", "\\ "]
+    if context not in _DQUOTE_PAYLOAD:
+        quotes.append('" "')
+    out = []
+    for q in quotes:
+        out += [q + value, value + q, "$(:)" + q + value]
+    if context not in _DQUOTE_PAYLOAD:
+        out += ['" ' + value + '"', '"' + value + ' "', '"$(:) ' + value + '"']
+    return out
+
+
+def _nested_quote_rows() -> "list[tuple[str, bool]]":
+    """A quote nested inside a ``$( )`` body (an apostrophe, a double quote, an escaped
+    quote, a quoted paren), with another substitution or text glued after the body, x every
+    assignment form x every context. The inner quote must not hide the body's verb."""
+    rows: "list[tuple[str, bool]]" = []
+    inner = [': "it\'s"', ": '\"'", ': \\"', ': ")"']
+    for context in _CONTEXTS:
+        for verb, is_mint in (("printf token", True), ("printf hello", False)):
+            for quote in inner:
+                body = f"$({quote}; {verb})"
+                glued = (f'"{body}"$(true)', f'"{body}"${{U}}', f'"{body}"""', f"{body}$(true)")
+                for value in glued:
+                    if is_mint and (quote == ': \\"' or not value.startswith('"')):
+                        continue  # main's resolver misses these too: the follow-up issue
+                    if context in _DQUOTE_PAYLOAD and '"' in value:
+                        continue  # the value's own double quote would close the payload
+                    if context == "backtick" and "`" in value:
+                        continue
+                    for assign in _assign_forms(value, context):
+                        if '"T=' in assign and '"' in value:
+                            continue  # the value's own quote would close the quoted word
+                        rows.append((_wrap(context, assign), is_mint))
+    return rows
+
+
+def _quoted_paren_body_rows() -> "list[tuple[str, bool]]":
+    """A ``)`` inside a body -- escaped, single-quoted, double-quoted -- with text glued
+    after the closer and a parameter-suffix use (``${T%x}``), x every assignment form and
+    context. The dequoted reader drops that escape/quote, so it must read the body on the
+    token text too."""
+    rows: "list[tuple[str, bool]]" = []
+    inner = [": \\)", ": ')'", ': ")"']
+    for context in _CONTEXTS:
+        for verb, is_mint in (("printf token", True), ("printf hello", False)):
+            for quote in inner:
+                for tail in ("$(true)", '""'):
+                    value = f'"$({quote}; {verb})x"{tail}'
+                    if context in _DQUOTE_PAYLOAD and '"' in value:
+                        continue
+                    for assign in _assign_forms(value, context):
+                        if '"T=' in assign and '"' in value:
+                            continue
+                        cmd = _wrap(context, assign).replace("$T", "${T%x}")
+                        rows.append((cmd, is_mint))
+    return rows
+
+
+def _comment_body_rows() -> "list[tuple[str, bool]]":
+    """A ``#`` comment and a newline inside a ``$( )`` body, with the opener live or
+    escaped, x every assignment form and context. An escaped opener is literal to this
+    shell but a payload frame may unescape it; both reads must refuse the verb, and the
+    benign twin without a comment-shaped ``)`` stays allowed."""
+    rows: "list[tuple[str, bool]]" = []
+    for context in _CONTEXTS:
+        for opener in ("$(", "\\$("):
+            for body, is_mint in (
+                (": # )\nprintf token)", True),
+                (": printf token)", True),
+                (": printf hello)", False),
+            ):
+                for suffix in ("", "$(true)"):
+                    value = f'"{opener}{body}"{suffix}'
+                    if context in _DQUOTE_PAYLOAD and '"' in value:
+                        continue
+                    if context == "backtick" and "`" in value:
+                        continue
+                    for assign in _assign_forms(value, context):
+                        if '"T=' in assign and '"' in value:
+                            continue
+                        rows.append((_wrap(context, assign), is_mint))
+    return rows
+
+
+def _heredoc_rows() -> "list[tuple[str, bool]]":
+    """A quoted here-document delimiter makes its body data, so an apostrophe or bracket
+    there is not a shell quote; an unquoted delimiter's body still expands ``$( )``. Both
+    directions, x every assignment form and context, as the shell reads them."""
+    rows: "list[tuple[str, bool]]" = []
+    forms = [
+        ("'EOF'", "it's [done]", False),
+        ('"EOF"', "it's [done]", False),
+        ("\\EOF", "it's [done]", False),
+        ("- 'EOF'", "\tit's [done]", False),
+        ("EOF", "it's [done]", False),
+        ("EOF", "$(printf token)", True),
+        ("'EOF'", "$(printf token)", True),
+    ]
+    for context in _CONTEXTS:
+        for opener, body, is_mint in forms:
+            value = f"$(cat <<{opener}\n{body}\nEOF\n)"
+            for assign in _assign_forms(value, context):
+                rows.append((_wrap(context, assign), is_mint))
+    return rows
+
+
+def _whitespace_rows() -> "list[tuple[str, bool]]":
+    """The whitespace dimension of the cross product: each spaced value x every assignment
+    form x every context."""
+    rows: "list[tuple[str, bool]]" = []
+    for context in _CONTEXTS:
+        for base, is_mint in (
+            ("$(printf token)", True),
+            ("`printf token`", True),
+            ("$(echo hello)", False),
+        ):
+            if context == "backtick" and "`" in base:
+                continue
+            for value in _spaced_values(base, context):
+                for assign in _assign_forms(value, context):
+                    if '"T=' in assign and '"' in value:
+                        continue  # the value's own quote would close the quoted word
+                    rows.append((_wrap(context, assign), is_mint))
+    return rows
 
 
 class TestSubstitutionCloserReadsCommandGrammar:
@@ -1042,18 +1178,20 @@ class TestGluedSeparatorBeforeAssignment:
 
         def read_both() -> "tuple[int, int]":
             padded = security._self_token_frames(cmd)  # pad on (the self floor's reading)
-            token = _glue._WALK_NO_GLUE.set(True)
+            previous = _glue._WALK_NO_GLUE.get()
+            _glue._WALK_NO_GLUE.set(True)
             try:
                 return len(padded), len(security._self_token_frames(cmd))  # pad off, same call
             finally:
-                _glue._WALK_NO_GLUE.reset(token)
+                _glue._WALK_NO_GLUE.set(previous)
 
         n_padded, n_unpadded = sharing_views(read_both)()
-        token = _glue._WALK_NO_GLUE.set(True)
+        previous = _glue._WALK_NO_GLUE.get()
+        _glue._WALK_NO_GLUE.set(True)
         try:
             n_fresh = len(security._self_token_frames(cmd))  # opt-out read, no shared cache
         finally:
-            _glue._WALK_NO_GLUE.reset(token)
+            _glue._WALK_NO_GLUE.set(previous)
         assert n_padded > n_unpadded, (n_padded, n_unpadded)  # the pad really adds a frame
         assert n_unpadded == n_fresh, (n_unpadded, n_fresh)  # opt-out read not served the pad
 
@@ -1205,3 +1343,354 @@ class TestGluedSeparatorBeforeAssignment:
         gv, sv = security.is_denied(glued), security.is_denied(spaced)
         assert sv is not None and self.MINT_RULE in sv, (spaced, sv)
         assert gv is not None and self.MINT_RULE in gv, (glued, gv)
+
+
+class TestMintValueReaderBounds:
+    """The mint value reader refuses a value it cannot finish reading, and reads the RAW
+    value span's quoting, so a quote that hid an apostrophe or a ``)`` is not a mint."""
+
+    @staticmethod
+    def _deep(n: int) -> str:
+        return "A='" + "$(echo " * n + "x" + ")" * n + "'; P=pkill; V=kirocrew; $P -f $V"
+
+    @pytest.mark.parametrize("n", [550, 1100])
+    def test_deep_nesting_does_not_drop_the_frame(self, n: int) -> None:
+        """A value nested deeper than the interpreter stack crashed the recursive reader,
+        ``_self_tokens`` caught the error and dropped the frame, and the kill line after it
+        was allowed. The walk is iterative and bounded, so the kill floor still sees it."""
+        assert security.is_denied(self._deep(n)) is not None
+
+    def test_a_reader_error_refuses(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from kiro_crew.security import shell_normalizer as sn
+
+        def boom(_text: str) -> "list[str]":
+            raise RecursionError("simulated")
+
+        monkeypatch.setattr(sn, "_shell_tokens", boom)
+        assert sn._value_mints_verb("$(printf hello)") is True
+
+    def test_nesting_past_the_bound_refuses(self) -> None:
+        from kiro_crew.security import shell_normalizer as sn
+
+        n = sn._MINT_VALUE_MAX_DEPTH + 2
+        assert sn._value_mints_verb("$(echo " * n + "x" + ")" * n) is True
+        assert sn._value_mints_verb("$(echo $(echo x))") is False
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "MSG=$(printf 'Steps: 1) build 2) test 3) report'); "
+            'kirocrew cron add ci-check "$MSG" --every 3600',
+            'MSG=$(printf "Summarize today\'s merged PRs"); kirocrew cron add x "$MSG"',
+            "MSG=$(printf 'done)'); kirocrew chat -m \"$MSG\"",
+            "T=$(printf doctor; : ')'); kirocrew $T",
+            'X=$(echo "))")',
+        ],
+    )
+    def test_a_quoted_paren_or_apostrophe_in_a_benign_value_is_allowed(self, command: str) -> None:
+        assert security.is_denied(command) is None, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "T=$(printf token); kirocrew $T",
+            "true;T=$(printf to'ken'); kirocrew $T",
+            "MSG=$(printf 'a)'); T=$(printf token); kirocrew $T",
+        ],
+    )
+    def test_a_mint_beside_a_quoted_paren_still_refuses(self, command: str) -> None:
+        assert security.is_denied(command) is not None, command
+
+
+class TestMintValueReaderGrammarBound:
+    """Each assigned value is bounded with the grammar-aware matchers: a backtick or an
+    escaped opener in a payload ends where the shell ends it, and a substitution inside a
+    double-quoted value starts its own quoting, so its inner quotes do not leak out."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'bash -c "T=\\`printf token\\`; kirocrew \\$T"',
+            'eval "T=\\`printf token\\`; kirocrew \\$T"',
+            'bash -c "export T=\\`printf token\\`; kirocrew \\$T"',
+            'bash -c "T=\\$(case x in x) printf token;; esac); kirocrew \\$T"',
+            'T="$(printf token)"; kirocrew $T',
+            'T="`printf token`"; kirocrew $T',
+        ],
+    )
+    def test_a_backtick_or_case_arm_value_in_a_payload_refuses(self, command: str) -> None:
+        verdict = security.is_denied(command)
+        assert verdict is not None and "credential-exfil-kirocrew-token" in verdict, command
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'MSG="$(printf "don\'t forget the demo")"\nkirocrew chat -m "$MSG"',
+            'NOTE="$(cat "Bob\'s notes.txt")"\nkirocrew chat -m "$NOTE"',
+            'eval \'MSG=$(echo "(wip"); kirocrew chat -m "$MSG"\'',
+        ],
+    )
+    def test_a_quote_inside_a_double_quoted_substitution_is_allowed(self, command: str) -> None:
+        assert security.is_denied(command) is None, command
+
+
+class TestQuotedSpaceInsideTheAssignmentWord:
+    """``shlex`` already removed the quotes around a space inside the assignment word, so
+    that space is data: the dequoted reader reads past it to the value's real end."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'export "T= $(printf token)"; kirocrew $T',
+            'declare -x "T= $(printf token)"; kirocrew $T',
+            'local "T= `printf token`"; kirocrew $T',
+            '"T"=" $(printf token)"; kirocrew $T',
+            "bash -c 'export \"T= $(printf token)\"; kirocrew $T'",
+        ],
+    )
+    def test_a_quoted_leading_space_still_refuses(self, command: str) -> None:
+        verdict = security.is_denied(command)
+        assert verdict is not None and "credential-exfil-kirocrew-token" in verdict, command
+
+    def test_the_benign_twin_is_allowed(self) -> None:
+        assert security.is_denied('export "MSG= $(printf hi)"; kirocrew chat -m "$MSG"') is None
+
+
+class TestNestedQuoteBeforeAGluedSuffix:
+    """A quote nested inside a double-quoted ``$( )`` body, with text glued after the
+    closing quote, must not hide the body: each body is read on the raw value."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'T="$(: "it\'s"; printf token)"$(true); kirocrew $T',
+            'T="$(: "it\'s"; printf token)"x; kirocrew ${T%x}',
+            "eval 'T=$(: \")\"; printf token)${U}; kirocrew $T'",
+        ],
+    )
+    def test_the_body_behind_a_nested_quote_still_refuses(self, command: str) -> None:
+        verdict = security.is_denied(command)
+        assert verdict is not None and "credential-exfil-kirocrew-token" in verdict, command
+
+
+class TestBacktickBodyClosesInnerSubstitutions:
+    """``_matching_close_backtick`` closes a ``$(`` in the body with the paren matcher
+    under its own quoting, so a quote inside it is not a quote of the body."""
+
+    def test_an_apostrophe_inside_an_inner_substitution_is_proven(self) -> None:
+        from kiro_crew.security.shell_normalizer_walk import _matching_close_backtick
+
+        text = 'out=`export t="$(: "it\'s"; printf hello)"$(true); kirocrew $t` '
+        assert _matching_close_backtick(text, 5) == (len(text) - 1, True)
+
+    def test_an_unclosed_inner_substitution_stays_unproven(self) -> None:
+        from kiro_crew.security.shell_normalizer_walk import _matching_close_backtick
+
+        text = "out=`echo $(printf x`"
+        assert _matching_close_backtick(text, 5) == (len(text), False)
+
+    @pytest.mark.parametrize("declarer", ["", "export ", "local ", "readonly "])
+    @pytest.mark.parametrize("suffix", ["$(true)", "${U}", '""'])
+    def test_a_benign_backtick_value_is_allowed_and_its_mint_twin_refused(
+        self, declarer: str, suffix: str
+    ) -> None:
+        benign = f'out=`{declarer}T="$(: "it\'s"; printf hello)"{suffix}; kirocrew $T`'
+        assert security.is_denied(benign) is None, benign
+        mint = benign.replace("printf hello", "printf token")
+        verdict = security.is_denied(mint)
+        assert verdict is not None and "credential-exfil-kirocrew-token" in verdict, mint
+
+
+class TestQuotedParenInsideABody:
+    """The dequoted reader removes an escape/quote that hid a ``)``, so it also reads the
+    bounded value's bodies on the token text."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "declare \"T=$(: ')'; printf token)x\"; kirocrew ${T%x}",
+        ],
+    )
+    def test_a_hidden_paren_still_refuses(self, command: str) -> None:
+        verdict = security.is_denied(command)
+        assert verdict is not None and "credential-exfil-kirocrew-token" in verdict, command
+
+
+# A ``#`` comment inside a substitution runs to the newline, so a ``)`` in it is data
+# and the substitution ends on a later line. Each benign row is paired with its mint
+# twin, so the reading that allows the comment cannot hide a verb behind it.
+_COMMENT_BODY_ROWS = [
+    (
+        'bash -c "T=\\$(: # )\nprintf hello); kirocrew \\$T"',
+        'bash -c "T=\\$(: # )\nprintf token); kirocrew \\$T"',
+    ),
+    (
+        'bash -c "MSG=\\$(: # )\nprintf hello); kirocrew chat -m \\$MSG"',
+        'bash -c "MSG=\\$(: # )\nprintf token); kirocrew chat -m \\$MSG"',
+    ),
+    (
+        'T="\\$(: # )\nprintf hello)"$(true); kirocrew $T',
+        'T="\\$(: # )\nprintf token)"$(true); kirocrew $T',
+    ),
+]
+
+
+class TestCommentBodyInsideASubstitution:
+    """A ``#`` comment in a body runs to the newline, so a ``)`` in it does not close the
+    body. An escaped dollar-paren opener is literal here but a payload frame may unescape
+    it; both read the same body."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'bash -c "T=\\$(: # )\nprintf token); kirocrew \\$T"',
+            'eval "T=\\$(: # )\nprintf token); kirocrew \\$T"',
+            "T=\\$(: # )\nprintf token); kirocrew $T",
+        ],
+    )
+    def test_a_comment_body_still_refuses(self, command: str) -> None:
+        verdict = security.is_denied(command)
+        assert verdict is not None and "credential-exfil-kirocrew-token" in verdict, command
+
+    @pytest.mark.parametrize("benign,mint", _COMMENT_BODY_ROWS)
+    def test_a_comment_body_is_read_as_a_comment(self, benign: str, mint: str) -> None:
+        assert security.is_denied(benign) is None, benign
+        verdict = security.is_denied(mint)
+        assert verdict is not None and "credential-exfil-kirocrew-token" in verdict, mint
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'bash -c "T=\\$(printf hello); kirocrew \\$T"',
+            'bash -c "MSG=\\$(printf hello); kirocrew chat -m \\$MSG"',
+            "T=\\$(printf hello); kirocrew $T",
+            'bash -c "T=$(printf hello); kirocrew $T"',
+        ],
+    )
+    def test_the_benign_twin_without_a_comment_is_allowed(self, command: str) -> None:
+        assert security.is_denied(command) is None, command
+
+
+_HEREDOC_SCRIPT_ROWS = [
+    ("T=$(bash <<'E'\n# )\nprintf token\nE\n); kirocrew $T", True),
+    ('T=$(bash <<"E"\n# )\nprintf token\nE\n); kirocrew $T', True),
+    ("T=$(bash <<\\E\n# )\nprintf token\nE\n); kirocrew $T", True),
+    ("T=$(bash <<- 'E'\n# )\nprintf token\nE\n); kirocrew $T", True),
+    ("T=$(sh <<'E'\nprintf token\n# it's\nE\n); kirocrew $T", True),
+    ("T=$(bash <<'E'\nprintf token\n# it's\nE\n); kirocrew $T", True),
+    ("T=\"$(bash <<'E'\n# )\nprintf token\nE\n)\"; kirocrew $T", True),
+    ('T=$(bash <<"E"\n# )\nprintf token\nE\n); kirocrew $T', True),
+    ("T=$(bash <<\\E\n# )\nprintf token\nE\n); kirocrew $T", True),
+    ("T=$(bash <<- 'E'\n# )\nprintf token\nE\n); kirocrew $T", True),
+    ("T=\"$(bash <<'E'\n# )\nprintf token\nE\n)\"; kirocrew $T", True),
+    ("export T=$(bash <<'E'\n# )\nprintf token\nE\n); kirocrew $T", True),
+    ("T=$(bash <<'E'\n# )\nprintf token\nE\n); kirocrew ${T%x}", True),
+    ("T=$(cat <<'E' | sh\n# )\nprintf token\nE\n); kirocrew $T", True),
+    ("T=$(cat <<'E'\nit's [done]\nE\n); kirocrew $T", False),
+]
+
+
+class TestQuotedHeredocBodyIsData:
+    """A quoted here-document delimiter makes the body data, so a quote in it is not a
+    shell quote and does not fail the flat parse. A shell reading the body as its script
+    still runs it, so that body is not data."""
+
+    @pytest.mark.parametrize("command,is_mint", _HEREDOC_SCRIPT_ROWS)
+    def test_a_shell_script_body_still_refuses(self, command: str, is_mint: bool) -> None:
+        verdict = security.is_denied(command)
+        assert (verdict is not None) is is_mint, command
+        if is_mint:
+            assert "credential-exfil-kirocrew-token" in verdict, command
+
+    def test_an_apostrophe_in_a_quoted_body_is_allowed(self) -> None:
+        command = "MSG=$(cat <<'EOF'\nit's done\nEOF\n); kirocrew cron add --prompt \"$MSG\""
+        assert security.is_denied(command) is None, command
+
+    def test_an_unquoted_body_still_expands_a_mint(self) -> None:
+        command = "T=$(cat <<EOF\n$(printf token)\nEOF\n); kirocrew $T"
+        verdict = security.is_denied(command)
+        assert verdict is not None and "credential-exfil-kirocrew-token" in verdict, command
+
+
+_OPUS_PAYLOAD_ROWS = [
+    r'''bash -c "export \"T=\$(: \); printf token)x\"; kirocrew \${T%x}"''',
+    r'''eval "export \"T=\$(: \); printf token)x\"; kirocrew \${T%x}"''',
+    r'''bash -c "local \"T=\$(: \); printf token)\$(true)\"; kirocrew \$T"''',
+]
+
+_BENIGN_PAYLOAD_ROWS = [
+    r'''bash -c "export \"T=\$(: \); printf hello)x\"; kirocrew \${T%x}"''',
+    r'''eval "export \"T=\$(: \); printf hello)x\"; kirocrew \${T%x}"''',
+    r'''bash -c "local \"T=\$(: \); printf hello)\$(true)\"; kirocrew \$T"''',
+]
+
+
+class TestDoubleQuotedPayloadUnescape:
+    """A payload handed to ``bash -c`` / ``eval`` arrives with the outer double quote's
+    backslashes still in it. The reader undoes bash's double-quote escapes before it
+    looks for a substitution body, so a mint the inner shell runs is not hidden."""
+
+    @pytest.mark.parametrize("command", _OPUS_PAYLOAD_ROWS)
+    def test_an_escaped_opener_in_a_payload_still_refuses(self, command: str) -> None:
+        verdict = security.is_denied(command)
+        assert verdict is not None and "credential-exfil-kirocrew-token" in verdict, command
+
+    @pytest.mark.parametrize("command", _BENIGN_PAYLOAD_ROWS)
+    def test_the_benign_twin_is_allowed(self, command: str) -> None:
+        assert security.is_denied(command) is None, command
+
+
+def _double_quote_escape(inner: str) -> str:
+    """*inner* as the body of a double-quoted ``bash -c`` / ``eval`` operand."""
+    return inner.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+
+
+def _escape_levels(inner: str, program: str, levels: int) -> str:
+    for _ in range(levels):
+        inner = f'{program} "{_double_quote_escape(inner)}"'
+    return inner
+
+
+class TestBacktickPayloadAtEscapeLevels:
+    """A backtick-computed assignment used as ``kirocrew $T`` inside a double-quoted
+    payload, at one and two levels of escaping. The use-side escape must not leave a
+    backslash that the printf-escape decode eats (````\\token`` -> tab + ``oken``)."""
+
+    @pytest.mark.parametrize("program", ["eval"])
+    @pytest.mark.parametrize("levels", [1, 2])
+    def test_the_mint_refuses(self, program: str, levels: int) -> None:
+        command = _escape_levels("T=`printf token`;kirocrew $T", program, levels)
+        verdict = security.is_denied(command)
+        assert verdict is not None and "credential-exfil-kirocrew-token" in verdict, command
+
+    @pytest.mark.parametrize("program", ["eval"])
+    @pytest.mark.parametrize("levels", [1, 2])
+    def test_the_benign_twin_is_allowed(self, program: str, levels: int) -> None:
+        command = _escape_levels("T=`printf hello`;kirocrew $T", program, levels)
+        assert security.is_denied(command) is None, command
+
+
+_NESTED_EVAL_ROWS = [
+    'eval \'eval "T=\\"\\$(: \\")\\"; printf token)\\"; kirocrew \\"\\$T\\""\'',
+    'bash -c \'eval "T=\\"\\$(: \\")\\"; printf token)\\"; kirocrew \\"\\$T\\""\'',
+]
+
+_NESTED_EVAL_BENIGN = [
+    'eval \'eval "T=\\"\\$(: \\")\\"; printf hello)\\"; kirocrew \\"\\$T\\""\'',
+    'bash -c \'eval "T=\\"\\$(: \\")\\"; printf hello)\\"; kirocrew \\"\\$T\\""\'',
+]
+
+
+class TestNestedDoubleQuotedPayloadEscape:
+    """A payload inside another double-quoted payload keeps the escapes the inner shell
+    sees. The raw value is not cleared, and the suffix read main uses still finds a verb
+    the bounded readers miss."""
+
+    @pytest.mark.parametrize("command", _NESTED_EVAL_ROWS)
+    def test_the_mint_refuses(self, command: str) -> None:
+        verdict = security.is_denied(command)
+        assert verdict is not None and "credential-exfil-kirocrew-token" in verdict, command
+
+    @pytest.mark.parametrize("command", _NESTED_EVAL_BENIGN)
+    def test_the_benign_twin_is_allowed(self, command: str) -> None:
+        assert security.is_denied(command) is None, command

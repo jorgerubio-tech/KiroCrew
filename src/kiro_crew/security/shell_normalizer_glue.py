@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import contextvars
 import re
+import shlex
 
+from .call_views import once_per_call
+from .shell_normalizer_programs import _DATA_CONSUMER_PROGRAMS
 from .shell_normalizer_walk import (
     _LOCAL_ASSIGN_RE,
     _SHELL_ASSIGN_RE,
@@ -28,7 +31,24 @@ from .shell_normalizer_walk import (
 )
 
 
-def _token_value_mints_verb(tokens: "list[str]", idx: int) -> bool:
+def _suffix_mint_verb(tokens: "list[str]", idx: int) -> bool:
+    """Main's original whole-suffix mint read, for a value the raw walk could not prove.
+
+    An escaped value can hide the verb outside the bounded span, so the suffix is read
+    the way main reads it: every ``$(...)`` / backtick body in the rest of the command.
+    """
+    from .shell_normalizer import _is_mint_verb  # local: that module imports this one
+    from .shell_normalizer_walk import _substitution_bodies
+
+    joined = " ".join(tokens[idx:])
+    return any(
+        any(_is_mint_verb(word) for word in body.split()) for body in _substitution_bodies(joined)
+    )
+
+
+def _token_value_mints_verb(
+    tokens: "list[str]", idx: int, raw_clear: "frozenset[str] | set[str]" = frozenset()
+) -> bool:
     """Reader (a) of the union: the mint read of the dequoted assignment at *idx*, bounded
     to its OWN value. The value of a computed assignment can span several dequoted tokens --
     ``shlex`` splits ``T=$(printf token)`` into ``T=$(printf`` and ``token)`` -- so the value
@@ -40,31 +60,126 @@ def _token_value_mints_verb(tokens: "list[str]", idx: int) -> bool:
     The parens are counted on the DEQUOTED tokens, where a quote that hid a paren is already
     gone, so an unbalanced or overshooting count is AMBIGUOUS and fails CLOSED -- it REFUSES
     (binds the name to the verb) rather than guessing a boundary or reading the whole suffix.
+
+    When *raw_clear* holds the name, its RAW value span already parsed cleanly and did not
+    mint (:func:`_raw_value_reads`), so the dequoted reading's ambiguity (a quote removed from
+    around an apostrophe or a ``)``) is not evidence and does not refuse: the words this
+    bounded reading finds are still scanned, but an ambiguous boundary or an unparseable
+    dequoted value defers to the raw reading.
     """
     from .shell_normalizer import _value_mints_verb  # local: that module imports this one
 
     match = _LOCAL_ASSIGN_RE.match(tokens[idx])
-    value = match.group(2) if match else ""
-    depth = value.count("(") - value.count(")")
-    if depth < 0:
-        return True  # more ``)`` than ``(`` already: the boundary is ambiguous -> fail closed
-    acc = [value]
-    j = idx + 1
-    while depth > 0 and j < len(tokens):
-        acc.append(tokens[j])
-        depth += tokens[j].count("(") - tokens[j].count(")")
-        if depth < 0:
-            return True  # a ``)`` with no matching ``(``: ambiguous -> fail closed
-        j += 1
-    if depth > 0:
-        return True  # the substitution's parens never balance: fail closed
-    return _value_mints_verb(" ".join(acc))
+    value = _double_quote_unescape(match.group(2) if match else "")
+    lenient = match is not None and match.group(1) in raw_clear
+    # Grow the joined text geometrically until the value's end is proven, so the read stays
+    # O(value) per assignment (a glued chain of N assignments stays O(N)). The text is the
+    # double-quote-unescaped view, because a payload frame hands the inner shell exactly
+    # that text; an escaped ``\$(`` it runs is a live substitution here too.
+    take = 4
+    while True:
+        stop = min(len(tokens), idx + 1 + take)
+        joined = _double_quote_unescape(" ".join([value, *tokens[idx + 1 : stop]]))
+        end = _dequoted_value_end(joined, len(value))
+        if end is not None and (end < len(joined) or stop == len(tokens)):
+            break
+        if stop == len(tokens):
+            return not lenient  # the value's end cannot be proven: fail closed
+        take *= 2
+    bounded = joined[:end]
+    raw = _mint_verb_in_bounded_text(bounded)
+    if raw is None and not lenient:
+        return True  # a body's end is unproven: refuse, never under-read
+    if raw:
+        return True  # the body found on the token text mints (a quote hid its end)
+    return _value_mints_verb(bounded, parse_check=not lenient)
+
+
+def _double_quote_unescape(text: str) -> str:
+    """*text* with the escapes a payload frame still carries after the outer double
+    quote was removed: a backslash before a dollar, a backtick or a newline. A doubled
+    backslash and a backslash-quote are left as they are, because the payload walk has
+    already read those."""
+    return re.sub(r"\\([$`\n])", r"\1", text)
+
+
+def _dequoted_value_end(text: str, first: int) -> "int | None":
+    """Where the value at the start of *text* ends: the first whitespace outside a
+    substitution, each ``$(``/``<(``/``>(`` and backtick skipped whole with the shared
+    grammar-aware matchers. None when a substitution's close is not proven in *text*.
+
+    Whitespace in the first *first* characters (the assignment token's own value) was
+    quoted -- ``shlex`` split the unquoted kind away -- so it is data, never the end."""
+    pos, n = 0, len(text)
+    while pos < n:
+        if text.startswith(("$(", "<(", ">("), pos):
+            close, proven = _matching_close_paren(text, pos + 2, (0, False))
+        elif text[pos] == "`":
+            close, proven = _matching_close_backtick(text, pos + 1)
+        elif text[pos].isspace() and pos >= first:
+            return pos
+        else:
+            pos += 1
+            continue
+        if not proven:
+            return None
+        pos = close
+    return n
 
 
 _RAW_ASSIGN_HEAD_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")
 
 
+def _quoted_heredoc_bodies_removed(value: str) -> str:
+    """*value* with each quoted-delimiter here-document body blanked for a flat parse.
+
+    A quoted tag (single-quoted, double-quoted or backslash-escaped, in the plain and
+    ``<<-`` forms) makes the body data
+    bash never expands, so an apostrophe or bracket in it must not fail the parse. An
+    unquoted tag's body is left in place, because bash expands ``$(...)`` there. A body
+    whose closing tag is not found is left in place, so the parse still fails closed.
+    """
+    if "<<" not in value:
+        return value
+    from .shell_commands import read_commands  # local: the reader imports this module
+
+    spans: "list[tuple[int, int]]" = []
+    for cmd in read_commands(value, heredocs=True):
+        program = (
+            cmd.argv[0].raw.rsplit("/", 1)[-1].removesuffix(".exe").lower() if cmd.argv else ""
+        )
+        # A data consumer (``cat``, ``tee``, ``grep``, ...) reads the body as DATA. A shell
+        # or interpreter reads it as a SCRIPT (``bash <<'EOF'``, ``cat <<'EOF' | sh``), and
+        # an unknown owner may too, so both keep the body and the caller fails closed.
+        if program not in _DATA_CONSUMER_PROGRAMS or cmd.separator in ("|", "|&"):
+            continue
+        for doc in cmd.heredocs:
+            if not doc.quoted or doc.arith_held:
+                continue
+            closing = value[doc.end : doc.tail].lstrip("\t ") if doc.tail >= 0 else ""
+            if doc.tail < 0 or not closing:
+                return value
+            spans.append((doc.start, doc.end))
+    if not spans:
+        return value
+    parts: "list[str]" = []
+    pos = 0
+    for start, end in sorted(spans):
+        if start < pos:
+            continue
+        parts.append(value[pos:start])
+        pos = end
+    parts.append(value[pos:])
+    return "".join(parts)
+
+
 def _minting_names(command: str) -> "set[str]":
+    """Names whose RAW assignment value computes the credential-minting verb: the first
+    half of :func:`_raw_value_reads`."""
+    return _raw_value_reads(command)[0]
+
+
+def _raw_value_reads(command: str) -> "tuple[set[str], set[str], set[str]]":
     """Names whose assignment VALUE, read on the RAW *command* text, computes the
     credential-minting verb (``T=$(printf <verb>); <name> $T`` computes the VERB, the
     spelling the program-name twin ``_protected_name_in_substitution`` does not cover).
@@ -81,53 +196,217 @@ def _minting_names(command: str) -> "set[str]":
     whitespace.
 
     Every substitution in the raw value span is scanned by ``_mint_verb_in_text``; a
-    substitution the reader cannot bound fails CLOSED (``skip_until`` runs to the end and the
+    substitution the reader cannot bound fails CLOSED (the walk stops there and the
     value, scanned to the end, is more text, never less). ONE walk per command, so a chain of
     N computed assignments is O(N), and a repeated value is one memoized read.
-    """
-    from .shell_normalizer import _mint_verb_in_text  # local: that module imports this one
 
+    Returns ``(minting, clear)``. *clear* names every name whose every raw computed value
+    span parsed (``shlex``) and did not mint, and that no value span left unbounded; reader
+    (a) uses it to tell a dequoting artefact from a real ambiguity.
+    """
+    # A payload frame reaches the inner shell with its outer double-quote escapes already
+    # removed (``\$`` -> ``$``, ``\"`` -> ``"`` ...), so the raw walk reads that same view;
+    # an escaped opener it runs is a live one here too.
+    command = _double_quote_unescape(command)
     names: "set[str]" = set()
+    clear: "set[str]" = set()
+    unclear: "set[str]" = set()
+    # Each proven substitution body is walked the same way, so an assignment inside a
+    # backtick or ``$( )`` body has a raw span too; nesting past the bound is not walked,
+    # and a name seen only there is never cleared (the refuse direction).
+    work: "list[tuple[str, int]]" = [(command, 0)]
+    for text, depth in work:
+        _walk_raw_values(text, depth, work, names, clear, unclear)
+    return names, clear - unclear - names, unclear
+
+
+def _walk_raw_values(
+    command: str,
+    depth: int,
+    work: "list[tuple[str, int]]",
+    names: "set[str]",
+    clear: "set[str]",
+    unclear: "set[str]",
+) -> None:
+    """One text's walk for :func:`_raw_value_reads`; queues each proven body on *work*."""
+    from .shell_normalizer import _mint_verb_in_text  # local: that module imports this one
+    from .shell_normalizer import _MINT_VALUE_MAX_DEPTH
+
+    unbounded = False  # a substitution never closed: the last value runs to the end
     n = len(command)
-    skip_until = 0
     word_start = True
     pending: "tuple[str, int] | None" = None  # (name, value start) while inside a value
 
-    def finish(end: int) -> None:
+    def finish(end: int, at_separator: bool) -> None:
+        """Read the open value. One ended by an ACTIVE separator, every substitution in it
+        proven, has its quoting proved by the walk itself; any other value keeps the flat
+        ``shlex`` parse check and fails closed on it."""
         nonlocal pending
         if pending is not None:
             name, value_start = pending
             value = command[value_start:end]
-            if _is_computed_value(value) and _mint_verb_in_text(value):
-                names.add(name)
+            # A ``\$(`` / ``\``` in the raw value is literal to this shell, but a payload
+            # frame may read the backslash off; the dequoted reader then sees a live opener
+            # this walk never proved, so the name is never cleared.
+            if "\\$(" in value or "\\`" in value:
+                unclear.add(name)
+            proved = not unbounded and (at_separator or _raw_value_parses(value))
+            if re.search(r"\\[$`]", value) or '\\"' in value or "\\\\" in value:
+                # An escape this walk did not decode is LITERAL here, but a payload frame
+                # may read it as live, and this walk may have ended the value at the
+                # whitespace inside it. The dequoted reader decides; this one neither
+                # convicts nor clears the name.
+                unclear.add(name)
+            elif _is_computed_value(value):
+                minted = _mint_verb_in_bounded_text(value) if proved else None
+                if minted is None:  # not proved, or a body in it has no proven end
+                    proved = False
+                    minted = _mint_verb_in_text(value)
+                if minted:
+                    names.add(name)
+                elif proved:
+                    clear.add(name)
+                else:
+                    unclear.add(name)
             pending = None
 
-    for step in _iter_shell_chars(command):
-        off = step.offset
-        if off < skip_until:
-            continue
-        if step.active and command.startswith(("$(", "<(", ">("), off):
-            # ``$`` and ``(`` are not quote characters, so the state entering the ``(``
-            # (``step.state``) is also the state just past it, which is what the matcher wants.
-            close, proven = _matching_close_paren(command, off + 2, (step.state, step.ansi))
-            skip_until, word_start = (close if proven else n), False
-            continue
-        if step.active and step.char == "`":
-            close, proven = _matching_close_backtick(command, off + 1)
-            skip_until, word_start = (close if proven else n), False
-            continue
-        if step.active and (step.char.isspace() or step.char in ";&|"):
-            finish(off)
-            word_start = True
-            continue
-        if word_start and step.active:
-            match = _RAW_ASSIGN_HEAD_RE.match(command, off)
-            if match:
-                finish(off)  # a value cannot open while another is still open
-                pending = (match.group(1), match.end())
-        word_start = False
-    finish(n)
-    return names
+    # A here-document body is DATA to the shell grammar, so its newlines and quotes do
+    # not end or open anything in this walk: the whole body (and its closing tag line)
+    # is skipped as one span and stays inside the assignment value, where the mint scan
+    # still reads its words. Spans are raw-text offsets, so they are found per text.
+    spans: "list[tuple[int, int]]" = []
+    if "<<" in command:
+        from .shell_commands import read_commands  # local: the reader imports this module
+
+        for cmd in read_commands(command, heredocs=True):
+            for doc in cmd.heredocs:
+                if doc.arith_held:
+                    continue
+                end = doc.tail if doc.tail >= 0 else doc.end
+                if end > doc.start:
+                    spans.append((doc.start, end))
+        spans.sort()
+    span_at = 0
+    resume: "tuple[int, bool, int] | None" = (0, False, 0)
+    while resume is not None:
+        steps, resume = _iter_shell_chars(command, *resume), None
+        for step in steps:
+            off = step.offset
+            while span_at < len(spans) and off >= spans[span_at][1]:
+                span_at += 1
+            if span_at < len(spans) and spans[span_at][0] <= off < spans[span_at][1]:
+                continue
+            closer: "tuple[int, bool] | None" = None
+            # An opener is live unquoted and inside double quotes (bash expands ``"$( )"``).
+            live = step.active or (step.state == 2 and step.text == step.char)
+            escaped_opener = (
+                len(step.text) == 2
+                and step.text.startswith("\\")
+                and command.startswith(("$(", "`"), off + 1)
+            )
+            if escaped_opener and depth < _MINT_VALUE_MAX_DEPTH:
+                # A payload frame unescapes ``\$`` into a live opener it may run; the raw
+                # spelling proves nothing about it, so it is never cleared, and the opener's
+                # body is queued for the same read as a live one.
+                unclear.update(name for name, _start in ([pending] if pending else ()))
+                op = off + 1
+                if command.startswith("$(", op):
+                    closer, body_start = _matching_close_paren(command, op + 2, (0, False)), op + 2
+                else:
+                    closer, body_start = _matching_close_backtick(command, op + 1), op + 1
+                if not closer[1]:
+                    unbounded = True
+                    break
+                work.append((command[body_start : closer[0] - 1], depth + 1))
+                # Resume past the closer as the live branch does: walking on into the body
+                # here queued every nested opener from every enclosing level (2^n walks).
+                # shortcut: each level re-reads the body it queues, so depth D costs O(D^2)
+                # at most; the depth cap is 64, upgrade when a caller needs more.
+                resume = (step.state, step.ansi, closer[0])
+                break
+            if live and command.startswith(("$(", "<(", ">("), off):
+                # A substitution body starts its own quoting, even inside ``"..."``.
+                closer, body_start = _matching_close_paren(command, off + 2, (0, False)), off + 2
+            elif live and step.char == "`":
+                closer, body_start = _matching_close_backtick(command, off + 1), off + 1
+            if closer is not None:
+                word_start = False
+                if not closer[1]:
+                    unbounded = True  # the value runs to the end: scanned whole, never less
+                    break
+                if depth < _MINT_VALUE_MAX_DEPTH:
+                    work.append((command[body_start : closer[0] - 1], depth + 1))
+                # Resume past the closer in the opener's own quote state, so a quote inside
+                # the substitution body does not leak into the rest of the command.
+                resume = (step.state, step.ansi, closer[0])
+                break
+            if step.active and (step.char.isspace() or step.char in ";&|"):
+                finish(off, True)
+                word_start = True
+                continue
+            if word_start and step.active:
+                match = _RAW_ASSIGN_HEAD_RE.match(command, off)
+                if match:
+                    finish(off, False)  # a value cannot open while another is still open
+                    pending = (match.group(1), match.end())
+            word_start = False
+    finish(n, False)
+
+
+@once_per_call()
+def _mint_verb_in_bounded_text(joined: str) -> "bool | None":
+    """``_mint_verb_in_text`` for a raw value whose end and quoting the raw walk already
+    proved. Its substitution bodies are found on the RAW value with the shared quote-aware
+    closers, so a quote nested inside ``$( )`` cannot hide a body, and each body is read on
+    its own; the words outside them are read without ``shlex``'s flat quote check, which is
+    blind to quotes nested in ``$( )``. None when any body's end is not proven: the caller
+    then reads the value flat, in the refuse direction."""
+    from .shell_normalizer import _value_mints_verb  # local: that module imports this one
+
+    bodies = _raw_value_bodies(joined)
+    if bodies is None:
+        return None
+    if any(_value_mints_verb(body) for body in bodies):
+        return True
+    return _value_mints_verb(joined, parse_check=False)
+
+
+def _raw_value_bodies(value: str) -> "list[str] | None":
+    """The top-level ``$( )`` / ``<( )`` / ``>( )`` / backtick bodies of a RAW value, found
+    the way :func:`_raw_value_reads` walks it (live unquoted or inside double quotes, each
+    body starting its own quoting). None when a body's end is not proven."""
+    bodies: "list[str]" = []
+    resume: "tuple[int, bool, int] | None" = (0, False, 0)
+    while resume is not None:
+        steps, resume = _iter_shell_chars(value, *resume), None
+        for step in steps:
+            off = step.offset
+            live = step.active or (step.state == 2 and step.text == step.char)
+            if live and value.startswith(("$(", "<(", ">("), off):
+                close, proven = _matching_close_paren(value, off + 2, (0, False))
+                start, body_end = off + 2, close - 1
+            elif live and step.char == "`":
+                close, proven = _matching_close_backtick(value, off + 1)
+                start, body_end = off + 1, close - 1
+            else:
+                continue
+            if not proven:
+                return None
+            bodies.append(value[start:body_end])
+            resume = (step.state, step.ansi, close)
+            break
+    return bodies
+
+
+def _raw_value_parses(value: str) -> bool:
+    """True if the RAW value span parses as the shell would read it (balanced quotes)."""
+    from .shell_normalizer import _decode_shell_quoted_literals
+
+    try:
+        shlex.split(_decode_shell_quoted_literals(value), posix=True)
+    except ValueError:
+        return False
+    return True
 
 
 # Seeded ALONGSIDE the as-written reading by ``_shell_payload_walk`` the same additive way
@@ -241,7 +520,7 @@ def _substitution_depths(command: str, data: "list[bool]") -> "list[int]":
     """
     depths = [0] * (len(command) + 1)
     stack: list[str] = []  # one entry per open paren: "sub" (child) or "plain" (subshell)
-    backtick = brace = 0
+    backtick = brace = subs = 0  # subs: the "sub" entries on the stack
     in_comment = False
     prev = ""  # the previous LIVE character, to tell ``$(`` / ``<(`` / ``>(`` from a bare ``(``
     for step in _iter_shell_chars(command):
@@ -259,12 +538,13 @@ def _substitution_depths(command: str, data: "list[bool]") -> "list[int]":
         elif live and brace == 0:
             if step.char == "(":
                 stack.append("sub" if prev in ("$", "<", ">") else "plain")
+                subs += stack[-1] == "sub"
             elif step.char == ")":
                 if stack:
-                    stack.pop()
+                    subs -= stack.pop() == "sub"
             elif step.char == "`":
                 backtick ^= 1
-        depth = sum(kind == "sub" for kind in stack) + backtick
+        depth = subs + backtick  # a running count: summing the stack is O(depth) per char
         for k in range(len(step.text)):
             if off + k <= len(command):
                 depths[off + k] = depth

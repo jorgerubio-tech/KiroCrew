@@ -102,3 +102,53 @@ class TestGluedAssignmentChainStaysLinear:
         ]
         for cmd in rows:
             assert is_denied(cmd) is None, cmd
+
+
+class TestSubstitutionDepthsStaysLinear:
+    """``_substitution_depths`` keeps a running count of open substitutions; summing the
+    open-paren stack at every character made 20 KB of nested ``(`` O(n * depth)."""
+
+    def test_nested_parens_are_linear_at_five_lengths(self):
+        from kiro_crew.security import shell_normalizer_glue as glue
+
+        def work_of(n: int) -> int:
+            command = "$(" * n + "x;T=1" + ")" * n
+            data = [False] * len(command)
+            return _interpreter_work(lambda: glue._substitution_depths(command, data))
+
+        work = [work_of(400 * k) for k in range(1, 6)]
+        for i in range(3):
+            assert _linear_work(work[i : i + 3]), work
+
+
+class TestEscapedOpenerWalkStaysLinear:
+    """The escaped-opener branch queues a body and resumes past its closer, so each byte is
+    read once per level. Continuing into the body queued every nested opener from every
+    enclosing level and stalled the gate at about 50 s for 92 characters."""
+
+    @staticmethod
+    def _cost(n: int, size: int = 4) -> None:
+        body = "x" * size
+        is_denied("T=$(true); echo " + "\\$(" * n + body + ")" * n)
+
+    def test_deep_nesting_stays_under_the_cap_bound(self):
+        # Not linear in depth: each level re-reads the body it queues, so the cost is
+        # quadratic, and the 64-level cap bounds it. Asserted on interpreter work, not a clock.
+        def work_of(n: int) -> int:
+            body = "x" * 4
+            command = "T=$(true); echo " + "\\$(" * n + body + ")" * n
+            return _interpreter_work(lambda: is_denied(command))
+
+        work_of(1)  # warm the first-call imports off the measured path
+        for depth, bound in ((16, 5_000_000), (32, 15_000_000), (64, 55_000_000)):
+            work = work_of(depth)
+            assert work < bound, (depth, work)
+
+    def test_body_length_is_linear_at_fixed_depth(self):
+        def work_of(size: int) -> int:
+            command = "T=$(true); echo " + "\\$(" * 8 + "x" * size + ")" * 8
+            return _interpreter_work(lambda: is_denied(command))
+
+        work_of(100)  # warm the first-call imports off the measured path
+        work = [work_of(size) for size in (1000, 1500, 2000)]
+        assert _linear_work(work), work

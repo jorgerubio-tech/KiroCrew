@@ -1,4 +1,4 @@
-+426
++783
 A control operator glued before an assignment (true;T=token; kirocrew $T) hid the
 assignment from the credential-mint resolver, because shlex keeps it in one token
 that does not begin with an assignment. The new shell_normalizer_glue.py uses
@@ -26,3 +26,31 @@ The prefilter regex carries a (?<![;&|]) anchor so the greedy [;&|]+ run is read
 from its first separator instead of restarting and backtracking at every offset, which
 was quadratic on a long separator run inside the synchronous deny gate; the anchor matches
 the same strings (asserted byte-for-byte against the pre-anchor pattern in the tests).
+
+The mint value reader walks nested substitution bodies with an explicit stack, refuses past
+64 levels or on any read error (a deep value had crashed it and dropped the frame), and
+reader (a) defers an ambiguous dequoted reading to a cleanly parsed raw value span.
+Round 16b bounds each value with the grammar-aware matchers in both readers (a value whose end
+cannot be proven refuses), lets a substitution inside a double-quoted value start its own
+quoting, and keeps a running depth count in _substitution_depths.
+Round 16d reads a quoted space inside the assignment word as data, never as the value end.
+Round 16e reads raw value bodies with the shared closers, walks assignments inside proven
+bodies, and closes a $( inside a backtick body with the paren matcher under its own quoting.
+Round 16f also reads the dequoted reader's bounded value on the token text, before quote
+removal, so a hidden paren inside a body cannot hide the mint verb.
+Round 16f3 treats an escaped $( / backtick in a raw value as unproven: its body is
+read for a mint and the name is never cleared, so a payload frame cannot run it unread.
+Round 16f3 treats an escaped $( / backtick in a raw value as unproven: its body is
+read for a mint and the name is never cleared, so a payload frame cannot run it unread.
+Round 16h blanks a quoted-delimiter heredoc body for the flat parse only (bash expands
+nothing in it), and the resolver reads the raw value before newlines are flattened.
+Round 16i blanks a quoted heredoc only for a proven data consumer; a shell or unknown owner
+keeps the body and refuses, because a stdin shell runs it.
+Round 16i reads a heredoc body as one span in the raw walk, so a stdin shell body is
+scanned as a script while a data consumer body stays part of the value.
+Round 16j reads a double-quoted payload with bash's own escapes removed before it bounds
+the value, and an escaped opener in a raw value waits for that reader to decide.
+Round 16j keeps a substituted value whole when its use was escaped, so the printf-escape
+decode cannot eat the first character.
+Round 16k falls back to main's own suffix read for a value carrying escapes, so a nested
+payload cannot hide a mint behind a quote the bounded reader already proved.

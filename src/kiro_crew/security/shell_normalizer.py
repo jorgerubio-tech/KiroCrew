@@ -79,6 +79,7 @@ from .shell_normalizer_redirects import (  # noqa: F401  (also re-exported for i
 from .shell_normalizer_values import (  # noqa: F401  (also re-exported for importers)
     _INDIRECT_VAR_USE_RE,
     _PARAM_TRANSFORM_RE,
+    _expand_variable_uses,
     _protected_name_in_substitution,
 )
 from .shell_normalizer_walk import (  # noqa: F401  (also re-exported for importers)
@@ -1193,6 +1194,11 @@ def _self_tokens(
             command = _heredoc_body_quotes_literal(command)
         if resolve and _glue._GLUE_PAD.get():
             command = _glue._pad_glued_assignment_separators(command)
+        # The resolver's RAW value reader needs the text before active newlines become
+        # `` ; ``: a here-document body keeps its own lines, so the reader can skip the
+        # body as one span and read the value around it. The tokens below still use the
+        # flattened command.
+        raw_command = command
         if "\n" in command:
             command = "".join(
                 " ; " if step.active and step.char == "\n" else step.text
@@ -1201,7 +1207,7 @@ def _self_tokens(
         tokens = normalize_shell_command(command)
         if not resolve:
             return tokens
-        return _resolve_function_aliases(_resolve_local_assignments(tokens, command))
+        return _resolve_function_aliases(_resolve_local_assignments(tokens, raw_command))
     except Exception:
         return []
 
@@ -1264,7 +1270,7 @@ def _mint_verb_in_text(joined: str) -> bool:
     return _value_mints_verb(joined)
 
 
-def _value_mints_verb(text: str) -> bool:
+def _value_mints_verb(text: str, *, parse_check: bool = True) -> bool:
     """True if *text* -- a raw assignment value, or a substitution body inside one --
     computes the credential-minting verb.
 
@@ -1276,20 +1282,44 @@ def _value_mints_verb(text: str) -> bool:
     CLOSED -- it REFUSES, rather than under-reading. Each substitution inside the dequoted
     text is scanned, and its own body recursively, so a verb nested any depth down
     (``$(echo $(printf token))``, ``"${U:-$(printf token)}"``) is still found.
+
+    The bodies are walked with an explicit stack, not recursion, so a deeply nested value
+    cannot exhaust the interpreter stack. A value nested past ``_MINT_VALUE_MAX_DEPTH``
+    levels, or any error while reading it, REFUSES: an error here would otherwise reach
+    ``_self_tokens``'s catch, which drops the frame and lets the command through.
     """
     try:
-        shlex.split(_decode_shell_quoted_literals(text), posix=True)
-    except ValueError:
-        return True  # the shell itself would not parse this value; refuse, never under-read
-    words = _shell_tokens(text)
-    if any(_is_mint_verb(word) for word in words):
-        return True
-    # Recurse only into a PROVEN (closed) body; an unproven one is the whole remainder this
-    # level already read, so recursing into it would re-scan it (quadratic) and find nothing.
-    return any(
-        proven and _value_mints_verb(body)
-        for body, proven in _substitution_body_spans(" ".join(words))
-    )
+        stack = [(text, 0)]
+        while stack:
+            value, depth = stack.pop()
+            if depth > _MINT_VALUE_MAX_DEPTH:
+                return True  # nested deeper than the reader bounds: refuse, never under-read
+            if parse_check:
+                try:
+                    shlex.split(
+                        _decode_shell_quoted_literals(_glue._quoted_heredoc_bodies_removed(value)),
+                        posix=True,
+                    )
+                except ValueError:
+                    return True  # the shell itself would not parse this value: refuse
+            words = _shell_tokens(value)
+            if any(_is_mint_verb(word) for word in words):
+                return True
+            # Only a PROVEN (closed) body; an unproven one is the whole remainder this level
+            # already read, so reading it again would be quadratic and find nothing new.
+            stack.extend(
+                (body, depth + 1)
+                for body, proven in _substitution_body_spans(" ".join(words))
+                if proven
+            )
+        return False
+    except Exception:
+        return True  # an unreadable value refuses; the frame catch would otherwise allow it
+
+
+# Substitution nesting the mint value reader follows before it refuses. Real values nest a
+# few levels; the bound keeps the walk's cost finite on a hostile value.
+_MINT_VALUE_MAX_DEPTH = 64
 
 
 def _resolve_local_assignments(tokens: "list[str]", command: str = "") -> "list[str]":
@@ -1310,6 +1340,8 @@ def _resolve_local_assignments(tokens: "list[str]", command: str = "") -> "list[
     # dequoted tokens); computed once, on first need. Empty *command* (a direct caller that
     # passes none) leaves it empty, so the mint binding is simply not added.
     minting: "set[str] | None" = None
+    raw_clear: "set[str]" = set()  # names whose raw value parsed and did not mint
+    raw_unclear: "set[str]" = set()  # names whose raw value needs the suffix read
     # ``X=<name>;$X <verb>`` glues the assignment and the next command into ONE token,
     # because ``shlex`` splits on whitespace only.  Split on top-level control operators
     # first so the assignment is seen as an assignment and the use as a use.
@@ -1397,8 +1429,12 @@ def _resolve_local_assignments(tokens: "list[str]", command: str = "") -> "list[
                 # ``\\$(`` in a ``-c`` / ``eval`` / backtick payload frame. Either reader
                 # convicting binds the name; both read the value with ``_value_mints_verb``.
                 if minting is None:
-                    minting = _glue._minting_names(command)
-                if assign.group(1) in minting or _glue._token_value_mints_verb(tokens, idx):
+                    minting, raw_clear, raw_unclear = _glue._raw_value_reads(command)
+                if (
+                    assign.group(1) in minting
+                    or _glue._token_value_mints_verb(tokens, idx, raw_clear)
+                    or (assign.group(1) in raw_unclear and _glue._suffix_mint_verb(tokens, idx))
+                ):
                     values[assign.group(1)] = "token"
             out.append(token)
             continue
@@ -1412,6 +1448,12 @@ def _resolve_local_assignments(tokens: "list[str]", command: str = "") -> "list[
             out.append(token)
             continue
         if values and "$" in token:
+            # A payload frame hands the inner shell the text its outer double quotes
+            # produced, so ``\\$T`` there is the USE of T, not a literal dollar. The
+            # escape is dropped before the expansions below; leaving it would put a
+            # backslash directly before the value, where the printf-escape decode
+            # reads ``\\t`` as a tab and hides a mint.
+            token = re.sub(r"\\\$(?=[A-Za-z_{])", "$", token)
             # ``${!V}`` is INDIRECT: it expands to the value of the variable NAMED by
             # ``V``, so resolving it takes two hops through the same table.  Done before
             # the ordinary substitution so what remains afterwards is a plain literal.
@@ -1423,13 +1465,7 @@ def _resolve_local_assignments(tokens: "list[str]", command: str = "") -> "list[
             # matters where it is used as a program or verb, and a wrong guess there is a
             # refusal, not a bypass.  The ``:-``/``:+``/``:=``/``:?`` DEFAULT forms are
             # excluded: they carry their own literal and are resolved separately.
-            token = _PARAM_TRANSFORM_RE.sub(lambda m: values.get(m.group(1), m.group(0)), token)
-            token = _INDIRECT_VAR_USE_RE.sub(
-                lambda m: values.get(values.get(m.group(1), ""), m.group(0)), token
-            )
-            token = _VAR_USE_RE.sub(
-                lambda m: values.get(m.group(1) or m.group(2), m.group(0)), token
-            )
+            token = _expand_variable_uses(token, values)
         out.append(token)
     return out
 

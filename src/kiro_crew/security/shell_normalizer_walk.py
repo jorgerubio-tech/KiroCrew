@@ -1146,13 +1146,26 @@ def _matching_close_backtick(text: str, start: int) -> "tuple[int, bool]":
     scanner: :func:`_backtick_closer` is the exact bash-faithful variant
     (backslash-only, returns ``-1``) -- reach for it when the caller needs the
     closer bash itself would pick rather than a fail-closed span.
+
+    A ``$(`` in the body is closed with :func:`_matching_close_paren` under its own
+    quoting, so a quote inside it (``"$(: "it's")"``) is not read as opening one in
+    the body; an inner substitution with no proven close leaves the body unproven.
     """
-    for step in _iter_shell_chars(text[start:]):
-        escaped = len(step.text) == 2
-        in_single = step.state == 1 and not (step.char == "'" and step.active)
-        if not escaped and not in_single and step.char == "`":
-            return (start + step.offset + len(step.text), True)
-    return (len(text), False)
+    state, ansi, pos = 0, False, start
+    while True:
+        for step in _iter_shell_chars(text, state, ansi, start=pos):
+            escaped = len(step.text) == 2
+            in_single = step.state == 1 and not (step.char == "'" and step.active)
+            if not escaped and not in_single and step.char == "`":
+                return (step.offset + len(step.text), True)
+            if not escaped and step.state != 1 and text.startswith("$(", step.offset):
+                close, proven = _matching_close_paren(text, step.offset + 2, (0, False))
+                if not proven:
+                    return (len(text), False)
+                state, ansi, pos = step.state, step.ansi, close
+                break
+        else:
+            return (len(text), False)
 
 
 def _backtick_closer(source: str, start: int) -> int:
