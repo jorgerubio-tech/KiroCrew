@@ -3353,8 +3353,8 @@ workflows your app ships through [`ctx.workflows`](#workflows-ctxworkflows) inst
 
 #### Live-target routes
 
-Level 34. The Gateway runs from one checkout of its repository, and can be pointed at
-another of that repository's worktrees and restarted into it: the cutover. Three routes
+Level 34. The Gateway runs from one checkout, and can be pointed at another worktree of
+a Kiro Crew repository and restarted into it: the cutover. Three routes
 expose it, and only through exact entries (an entry that starts with `=`): a broader
 entry that matches the path admits your token past the scope check and is refused by the
 route all the same.
@@ -3370,15 +3370,16 @@ route all the same.
   worktree: `POST {path}` answers `{ok, granted, token}`, `PUT {token}` renews it
   (`{ok, renewed}`; renew every 10 seconds, it lapses 30 seconds after the last), and
   `DELETE {token}` releases it. `granted: false` is a normal answer: a cutover is in
-  flight or has committed, or a start from that checkout runs. A lease only delays a
-  cutover; keep the token to yourself, since it is what renews and releases the lease.
+  flight or has committed, a restart of the Gateway is under way, or a start from that
+  checkout runs. A lease delays a cutover and a restart; keep the token to yourself,
+  since it is what renews and releases the lease.
 - `POST /api/gateway/live-target/cutover` is the cutover itself, with
   `{path, dry_run?, expected_staged?, undo?}`. It is the machine owner's alone: your
   page calls it with the person's session through a declared
   `=/api/gateway/live-target/cutover`, and your app's token, a Shared Crew teammate and
   every other caller are refused `403 owner_only`. The Gateway checks the target itself:
-  a worktree its own `git worktree list` names for the repository it runs from, a real
-  directory the operator owns, holding the package. Refusals come back as `ok: false`
+  a worktree its own `git worktree list` names for the repository the path belongs to,
+  a real directory the operator owns, holding the package. Refusals come back as `ok: false`
   with a `code`; `dry_run` answers the `plan` without changing anything.
 
 A page that restarts the Gateway on its own (to apply a build, say) calls the restart
@@ -3386,7 +3387,9 @@ Settings → About uses: declare `=/api/restart` and `POST /api/restart` with th
 session. It answers `{ok: true, status: "restarting"}` before it restarts, refuses your
 app's token whatever you declare, and admits the owner and a Shared Crew teammate, as it
 always has. It names no start identity; the dashboard reloads the tab once the Gateway is
-back.
+back. While a worktree removal holds a lease it answers `409` with `code:
+"removal_in_progress"` and restarts nothing; show your own words for that code and let
+the person try again once the removal finishes.
 
 ### Verified download (`ctx.verified_download`)
 

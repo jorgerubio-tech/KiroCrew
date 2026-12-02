@@ -3,13 +3,13 @@
 A path the cutover route names is a SELECTOR, never a target on its own say-so. The
 gateway accepts it only when it verifies all three itself:
 
-(a) it is a worktree that ``git worktree list`` lists for the repository of the
-    checkout the gateway is running from, with that git run by the gateway (the
-    trusted ``git``, through the sandboxed spawn path, the repository's
-    config-defined hooks turned off). A gateway running from a packaged install has
-    no checkout of its own, so its cutover onto a source checkout (how such an install
-    starts running one) is judged against the repository the path itself belongs to,
-    the same way: the gateway's own git lists it and (b) matches the directory;
+(a) it is a worktree that ``git worktree list`` lists for the repository the path
+    itself belongs to, with that git run by the gateway (the trusted ``git``, through
+    the sandboxed spawn path, the repository's config-defined hooks turned off). Not
+    only the repository of the checkout the gateway runs from: a gateway on a packaged
+    install runs from none, and the page that offers the cutover may manage another
+    clone than the one the gateway runs from. A directory that is no worktree root of
+    its repository is no target, whoever names it;
 (b) it is a real directory the operator owns, opened without following a link at
     its name (``platform_compat.pin_directory``), and that very directory, by its
     device and inode, is the one git lists;
@@ -32,7 +32,7 @@ from pathlib import Path
 
 from kiro_crew import git_config_hooks, platform_compat, sandbox
 from kiro_crew.executors import subprocess_executor
-from kiro_crew.gateway_cutover import host_tools, service
+from kiro_crew.gateway_cutover import host_tools
 from kiro_crew.security import redact
 
 #: Where a checkout keeps the package, below its root.
@@ -225,16 +225,14 @@ async def verify_cutover_target(raw: str) -> tuple[Path | None, str, str]:
     missing = await loop.run_in_executor(subprocess_executor(), _package_refusal, raw)
     if missing is not None:
         return _refuse("missing_package", f"refusing {raw!r} as a cutover target: {missing}")
-    running = await loop.run_in_executor(subprocess_executor(), service._running_checkout)
-    # A packaged gateway has no repository of its own: the path's own repository is
-    # asked instead, by the same git, and must list the very directory opened above.
-    listed, failure = await _listed_worktrees(running if running is not None else Path(raw))
+    # The path's own repository, asked by the gateway's own git, must list the very
+    # directory opened above.
+    listed, failure = await _listed_worktrees(Path(raw))
     if listed is None:
         return _refuse("git_failed", failure)
     found = await loop.run_in_executor(subprocess_executor(), _match, raw, identity, listed)
     if found is None:
-        whose = "the repository the gateway runs from" if running is not None else "its repository"
-        return _refuse("unknown_path", f"{raw!r} is not a worktree of {whose}")
+        return _refuse("unknown_path", f"{raw!r} is not a worktree of its repository")
     return found, "", ""
 
 

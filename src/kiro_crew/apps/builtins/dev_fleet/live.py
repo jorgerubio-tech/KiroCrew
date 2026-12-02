@@ -196,22 +196,6 @@ async def removal_lease(path: str) -> AsyncIterator[_leases.LeaseOutcome]:
             pass
 
 
-#: What the page shows instead of restarting while this process removes a worktree.
-RESTART_HELD_BY_REMOVAL = "a worktree removal is in progress — retry once it has completed"
-
-
-def restart_refusal() -> str | None:
-    """Why the page must not restart the gateway now, or ``None`` when it may.
-
-    A restart tree-kills every app backend, this one with its ``git worktree
-    remove`` included, and the dashboard's ``POST /api/restart`` takes no removal
-    lease into account. So while this process holds one (``removal_lease``
-    registers each in ``_LEASE_LOSS_EVENTS`` for the life of its block), the page
-    is told to wait, as Dev Fleet's own restart refused ``busy`` under a lease.
-    """
-    return RESTART_HELD_BY_REMOVAL if _leases._LEASE_LOSS_EVENTS else None
-
-
 async def _gateway_service_reason() -> str | None:
     """Human-readable reason the gateway service cannot be driven, or ``None``.
 
@@ -248,7 +232,6 @@ __all__ = (
     "LeaseOutcome",
     "PointerState",
     "PointerUnavailable",
-    "RESTART_HELD_BY_REMOVAL",
     "RemovalLeaseClient",
     "_GATEWAY_SERVICE_ACTIVE",
     "_GATEWAY_SERVICE_CHECK_AT",
@@ -300,7 +283,6 @@ __all__ = (
     "renew_removal_lease",
     "removal_in_progress",
     "removal_lease",
-    "restart_refusal",
     "install_pointer_provider",
     "pointer_state",
 )

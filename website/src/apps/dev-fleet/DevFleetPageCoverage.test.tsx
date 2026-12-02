@@ -1462,11 +1462,13 @@ describe('DevFleetPage gateway restart handshake', () => {
     await waitFor(() => expect(screen.queryByTestId('gateway-restart-error')).toBeNull())
   }, 15000)
 
-  it('does not restart while the backend is removing a worktree, and says why', async () => {
+  it('says in its own words that the gateway waits out a worktree removal', async () => {
     let posts = 0
     installFetch({ ...fleetOf(MAIN_ROW), gateway_service_active: true }, (u, opts) => {
-      if (u.includes('/apps/dev-fleet/api/health')) return res({ status: 'ok', start_id: '7', restart_refusal: 'a worktree removal is in progress — retry once it has completed' })
-      if (u.includes('/api/restart') && isPost(opts)) { posts++; return res({ ok: true, status: 'restarting' }) }
+      if (u.includes('/api/restart') && isPost(opts)) {
+        posts++
+        return res({ ok: false, code: 'removal_in_progress', error: 'Cannot restart: a worktree removal is in progress.' }, 409)
+      }
       return null
     })
     renderPage()
@@ -1475,8 +1477,9 @@ describe('DevFleetPage gateway restart handshake', () => {
     const dialog = await screen.findByRole('dialog')
     fireEvent.click(within(dialog).getByRole('button', { name: 'Restart' }))
     const banner = await waitFor(() => screen.getByTestId('gateway-restart-error'))
-    expect(banner).toHaveTextContent('a worktree removal is in progress')
-    expect(posts).toBe(0)
+    expect(banner).toHaveTextContent('Restart waits for a worktree removal. Try again once it finishes.')
+    expect(banner).not.toHaveTextContent('Cannot restart')
+    expect(posts).toBe(1)
   }, 15000)
 
   it('names the failed operation when the restart POST cannot be sent', async () => {

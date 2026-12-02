@@ -9,8 +9,8 @@ a registered copy's token reaches the pointer and the lease routes and nothing e
 under ``/api/gateway/``, and is still refused the cutover and the restart.
 
 ``POST /api/restart`` takes no app gate: it answers the owner on a host with no app
-installed at all, as it did before any app declared it. It takes no removal lease into
-account either, so the page asks the backend first, which names a removal it holds.
+installed at all, as it did before any app declared it. It and a removal lease never both
+go ahead; ``test_gateway_restart_removal_lease.py`` pins that for every restart.
 
 Owning specs: docs/system-specs/modules/dev-fleet.md and
 docs/system-specs/modules/app-kit-platform.md, section 52.
@@ -18,7 +18,6 @@ docs/system-specs/modules/app-kit-platform.md, section 52.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,7 +30,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 import kiro_crew.sel as sel_module
 from kiro_crew.apps import core_route_grants, manager
-from kiro_crew.apps.builtins.dev_fleet import http_api, live, pointer_broker
+from kiro_crew.apps.builtins.dev_fleet import pointer_broker
 from kiro_crew.dashboard.handlers import gateway_cutover as routes
 from kiro_crew.dashboard.handlers import updates_apply
 from kiro_crew.gateway_cutover import cutover, leases
@@ -217,25 +216,7 @@ async def test_the_owners_restart_works_with_no_app_installed(
     assert not [r for r in audit.rows if r.get("outcome") == "denied"]
 
 
-# ── the page's restart waits out the backend's own removal ────────────────────
-
-
-@pytest.mark.asyncio
-async def test_the_backend_tells_the_page_to_hold_its_restart_during_a_removal(monkeypatch) -> None:
-    """``POST /api/restart`` takes no removal lease into account, and a restart cuts an
-    app backend's ``git worktree remove``; so the health the page reads before it
-    restarts names the removal while this process holds a lease, and nothing after."""
-    monkeypatch.setattr(live, "_cached_gateway_start_id", AsyncMock(return_value="7"))
-    monkeypatch.setattr(live, "_LEASE_LOSS_EVENTS", {"/wt/removing": asyncio.Event()})
-    body = json.loads((await http_api.api_health(None)).text)
-    assert body == {
-        "status": "ok",
-        "start_id": "7",
-        "restart_refusal": live.RESTART_HELD_BY_REMOVAL,
-    }
-    monkeypatch.setattr(live, "_LEASE_LOSS_EVENTS", {})
-    body = json.loads((await http_api.api_health(None)).text)
-    assert body["restart_refusal"] is None
+# ── no lease while a restart is under way ─────────────────────────────────────
 
 
 @pytest.mark.asyncio

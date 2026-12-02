@@ -105,23 +105,38 @@ describe('devFleetApi namespaces', () => {
   })
 })
 
-describe('devFleetApi restartState', () => {
-  // `POST /api/restart` names no start identity and takes no removal lease into
-  // account, so a restart reads both from the backend's health first.
-  it('reads the start identity and the restart refusal the backend reports', async () => {
+describe('devFleetApi gatewayStartId', () => {
+  // `POST /api/restart` names no start identity, so a restart reads the one to wait
+  // past from the backend's health first.
+  it('reads the start identity the backend reports', async () => {
     const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ status: 'ok', start_id: '12345', restart_refusal: 'a worktree removal is in progress' }), { status: 200 }),
+      new Response(JSON.stringify({ status: 'ok', start_id: '12345' }), { status: 200 }),
     )
-    await expect(api.restartState()).resolves.toEqual({ startId: '12345', refusal: 'a worktree removal is in progress' })
+    await expect(api.gatewayStartId()).resolves.toBe('12345')
     expect(spy.mock.calls[0][0]).toBe('/apps/dev-fleet/api/health')
   })
 
-  it('is empty when the backend reports neither or cannot be read', async () => {
-    mockResponse(JSON.stringify({ status: 'ok', start_id: null, restart_refusal: null }), 200)
-    await expect(api.restartState()).resolves.toEqual({ startId: null, refusal: null })
+  it('is null when the backend reports none or cannot be read', async () => {
+    mockResponse(JSON.stringify({ status: 'ok', start_id: null }), 200)
+    await expect(api.gatewayStartId()).resolves.toBeNull()
     vi.restoreAllMocks()
     mockResponse('backend gone', 502)
-    await expect(api.restartState()).resolves.toEqual({ startId: null, refusal: null })
+    await expect(api.gatewayStartId()).resolves.toBeNull()
+  })
+})
+
+describe('devFleetApi restartHeldByRemoval', () => {
+  // The gateway refuses its restart while a worktree removal runs, by code.
+  it('names the 409 the restart answers during a removal, and nothing else', async () => {
+    mockResponse(JSON.stringify({ ok: false, code: 'removal_in_progress', error: 'Cannot restart' }), 409)
+    const held = await api.postHost(api.RESTART_PATH, {}).catch((e: unknown) => e)
+    expect(held).toBeInstanceOf(ApiError)
+    expect(api.restartHeldByRemoval(held)).toBe(true)
+    vi.restoreAllMocks()
+    mockResponse(JSON.stringify({ ok: false, code: 'shutting_down', error: 'Cannot restart' }), 409)
+    const other = await api.postHost(api.RESTART_PATH, {}).catch((e: unknown) => e)
+    expect(api.restartHeldByRemoval(other)).toBe(false)
+    expect(api.restartHeldByRemoval(new Error('Failed to fetch'))).toBe(false)
   })
 })
 

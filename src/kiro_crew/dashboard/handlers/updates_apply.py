@@ -111,6 +111,29 @@ async def _resolve_restart_target(
     return None, exe, None
 
 
+def _removal_refusal() -> tuple[str, str] | None:
+    """``(code, sentence)`` while a worktree removal holds a lease here, else ``None``.
+
+    A restart's successor reaps every app backend, so a restart that lands while one
+    runs ``git worktree remove`` cuts it half way. Each removal holds a lease in this
+    process for as long as it runs (:mod:`kiro_crew.gateway_cutover.leases`), and the
+    lease route grants none while a restart runs (:func:`_restart_running`). A caller
+    reads this after its last await and claims the restart with no await between the
+    two, on the loop that serves the lease route, so a lease and a restart never both
+    go ahead.
+    """
+    # Function-local: the gateway imports this module at boot, and the cutover package
+    # loads only when a lease or a restart asks for it.
+    from kiro_crew.gateway_cutover import leases
+
+    if not leases.removal_in_progress():
+        return None
+    return (
+        "removal_in_progress",
+        "Cannot restart: a worktree removal is in progress. Restart again once it has finished.",
+    )
+
+
 @update_ownership.owning(update_ownership.Step.RESTART)
 async def _restart_gateway(
     state: DashboardState,
@@ -152,6 +175,12 @@ async def _restart_gateway(
     admitted = admission_held
     committed = False
     try:
+        # Read with no await since the claim above, which the lease route reads.
+        removal = _removal_refusal()
+        if removal is not None:
+            logger.info("Gateway restart refused: %s", removal[0])
+            state.push_update_progress("error", removal[1])
+            return False
         state.push_update_progress("restarting", "Restarting server…")
         launcher, exe, refusal = await _resolve_restart_target(resolver)
         if refusal is not None:
@@ -664,7 +693,8 @@ async def api_gateway_restart(request: web.Request) -> web.Response:
                 status=409,
             )
 
-    return await _start_gateway_restart(state, force=force)
+    caller = str(request.get("user") or "unknown")
+    return await _start_gateway_restart(state, force=force, refusal_caller=caller)
 
 
 async def _start_gateway_restart(
@@ -674,6 +704,7 @@ async def _start_gateway_restart(
     holds_admission: Callable[[], bool] | None = None,
     hand_over_admission: Callable[[], None] | None = None,
     join_running: bool = False,
+    refusal_caller: str | None = None,
 ) -> web.Response:
     """Answer a restart request: refuse it before the 200, or start the one restart task.
 
@@ -697,6 +728,10 @@ async def _start_gateway_restart(
     preflight would read as held elsewhere, and a caller told 409 there would
     start a second gateway beside one that is about to exec. ``POST /api/restart``
     leaves it off and keeps its own answer order.
+
+    While a worktree removal holds a lease (:func:`_removal_refusal`) it answers
+    ``409 removal_in_progress`` and writes a denied security event log row for
+    *refusal_caller*; a caller that records its own answers passes ``None``.
     """
     # Refuse a restart that cannot run BEFORE the 200, while the client still
     # holds the request: after it, a refusal reaches the user only as a
@@ -712,6 +747,16 @@ async def _start_gateway_restart(
     if joining:
         # After the last await, so no restart can start between this read and the answer.
         return web.json_response({"ok": True, "status": "restarting", "already_in_progress": True})
+
+    # After the last await, with no await from here to the task latch below: the lease
+    # route grants on this same loop, so either it sees this restart's latch or this
+    # check sees its lease.
+    removal = _removal_refusal()
+    if removal is not None:
+        code, sentence = removal
+        if refusal_caller is not None:
+            _audit_restart_denied(refusal_caller, code)
+        return web.json_response({"ok": False, "error": sentence, "code": code}, status=409)
 
     held = holds_admission is not None and holds_admission()
     # The admission refusals that need no side effect (the gateway is shutting
@@ -765,6 +810,22 @@ async def _start_gateway_restart(
     if held and hand_over_admission is not None:
         hand_over_admission()
     return web.json_response({"ok": True, "status": "restarting"})
+
+
+def _audit_restart_denied(caller: str, code: str) -> None:
+    """One denied ``update.restart`` row; a failed write never changes the answer."""
+    try:
+        from kiro_crew.sel import sel
+
+        sel().log_api_access(
+            caller=caller,
+            operation="update.restart",
+            outcome="denied",
+            source="dashboard",
+            resources=code,
+        )
+    except Exception:  # noqa: BLE001 - audit must not undo the decision
+        logger.debug("SEL audit for update.restart failed", exc_info=True)
 
 
 def _restart_running(state: DashboardState) -> bool:

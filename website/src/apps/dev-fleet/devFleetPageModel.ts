@@ -92,7 +92,7 @@ export function syncFailureTail(out: string[]): string {
 /* ─── Restart identity handshake ─── */
 // The cutover (POST /api/gateway/live-target/cutover) returns the unit's start
 // identity captured BEFORE the bounce; the restart (POST /api/restart) names none,
-// so the page reads it first (`restartState`). GET /apps/dev-fleet/api/health
+// so the page reads it first (`gatewayStartId`). GET /apps/dev-fleet/api/health
 // reports the CURRENT one. (It must be the /api/ path: the gateway only proxies /apps/dev-fleet/api/*
 // to the backend -- the bare /health is the gateway's own internal liveness
 // poll and never reaches the browser.) The UI holds "Restarting — reconnecting"

@@ -13961,12 +13961,17 @@ app's namespace, so the trust prompt lists them in its host-path box at install,
 and update (§ 33, "The trust prompt names the host paths").
 
 **The target check** (`target.verify_cutover_target`) is the gateway's, never the
-app's: (a) a worktree that `git worktree list` lists for the repository of the
-checkout the gateway runs from, with the trusted git run by the gateway through the
-spawn path and the repository's config-defined hooks off; a gateway running from a
-packaged install has no checkout of its own, so its cutover onto a source checkout (how
-such an install starts running one, which Dev Fleet's own route accepts today) is judged
-against the repository the path itself belongs to, by the same git and the same match;
+app's: (a) a worktree that `git worktree list` lists for the repository the path itself
+belongs to, with the trusted git run by the gateway through the spawn path and the
+repository's config-defined hooks off. Not only the repository the gateway runs from: a
+gateway on a packaged install runs from none, and Dev Fleet may manage another clone
+(`dev_fleet.repo_path`), whose worktrees its own route accepted; core names no app and
+takes no caller's word for which repository counts, so it accepts a worktree root of any
+repository, and a directory that is not one (a subdirectory of a worktree that holds
+the package) is `unknown_path`. Nothing ties the target to a repository the operator
+chose, and nothing did on Dev Fleet's route either, whose repository came from a config
+value or an environment variable the operator's own processes can set: the guard is the
+route's owner gate, the owner's own click and the dry-run plan the cutover shows first;
 (b) a real directory the operator owns, opened with no link followed at its name
 (`platform_compat.pin_directory`), whose device and inode match the directory git
 lists; on Windows the owner is read from its security descriptor under
@@ -13990,11 +13995,15 @@ installed.
 **Dev Fleet on the routes** (owner ruling D9 = A, row F8b-2). Its page calls Make live,
 its staged cancel and Switch back on `POST /api/gateway/live-target/cutover` and
 Restart on `POST /api/restart`, with the owner's session; for the restart, which names
-no start identity and takes no removal lease into account, it reads the backend's
-`start_id` first, and posts nothing while the backend reports a removal it holds a lease
-for (`restart_refusal`); the lease route in turn grants no lease while a restart of the
-gateway is under way (`updates_apply._restart_running`), since that restart's successor
-reaps every app backend. Its backend reads the
+no start identity, it reads the backend's `start_id` first. A restart's successor reaps every app backend, so a restart and a
+removal lease never both go ahead: every in-gateway restart (`POST /api/restart` and its
+`when-idle` restart mode, the restart's own claim in `updates_apply._restart_gateway`,
+Slack's `/kirocrew restart`) reads `leases.removal_in_progress()` after its last await
+and claims the restart with no await between (`updates_apply._removal_refusal`), and the
+lease route grants no lease while a restart is under way
+(`updates_apply._restart_running`), both on the one loop. `POST /api/restart` answers
+`409 removal_in_progress` with a denied `update.restart` row, and the page shows its own
+sentence for that code (`pages.devFleetPage.restart_waits_for_removal`). Its backend reads the
 pointer and takes, renews and releases removal leases on the pointer and lease routes
 with its app token (`pointer_broker.POINTER_ROUTE`, `LEASE_ROUTE`). Its `app.json`
 declares the four exact entries; a built-in approves what it ships, and the app
@@ -14043,7 +14052,8 @@ it, and every caller without an app token; each exact entry admits no other
 `/api/gateway/` path; `POST /api/restart` refuses an app token holding `=/api/restart`
 server-side and a teammate keeps it; and the pin tool counts the entries at level 34.
 `test/test_gateway_cutover_target.py` pins the target check against stubbed and real
-repositories, a packaged gateway's included, `test/test_gateway_cutover_host_tools.py`
+repositories, another clone's worktree and a packaged gateway's included,
+`test/test_gateway_cutover_host_tools.py`
 the spawn path, and `test/test_gateway_cutover_engine.py` the entry point's own refusals
 and that it takes no caller's check. Dev Fleet's cutover tests run `make_live` itself, with
 the target check answered from the fleet's discovery stubs

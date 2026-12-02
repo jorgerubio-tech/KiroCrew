@@ -700,6 +700,36 @@ async def _handle_restart(
         )
         return
 
+    # The successor reaps every app backend, so a restart that lands mid ``git worktree
+    # remove`` cuts it half way. Refused while a removal holds a lease, and claimed with
+    # no await since that read, so the lease route grants none until the exit
+    # (``updates_apply._removal_refusal``, which the dashboard's restarts read).
+    from kiro_crew.gateway_cutover import leases
+
+    if leases.removal_in_progress():
+        sel().log_tool_invocation(
+            session_key="",
+            source="slack",
+            tool_name="/kirocrew restart",
+            outcome="denied",
+            resources=f"user={caller_id},reason=removal_in_progress",
+        )
+        await respond("⛔ A worktree removal is in progress. Restart again once it has finished.")
+        return
+    state = orch.dashboard_state
+    claimed = state is not None and getattr(state, "_gateway_restart_in_progress", None) is False
+    if state is not None and claimed:
+        state._gateway_restart_in_progress = True
+    try:
+        await _restart_approved(orch, caller_id, respond)
+    finally:
+        # Reached only when the restart raised instead of exiting.
+        if state is not None and claimed:
+            state._gateway_restart_in_progress = False
+
+
+async def _restart_approved(orch: GatewayOrchestrator, caller_id: str, respond: Callable) -> None:
+    """The owner's approved restart: save the chats, stop, close the sessions, and exit."""
     sel().log_tool_invocation(
         session_key="",
         source="slack",

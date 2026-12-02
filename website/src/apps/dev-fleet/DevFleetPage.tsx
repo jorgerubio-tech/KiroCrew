@@ -937,14 +937,18 @@ export default function DevFleetPage() {
 
   // The dashboard's own restart (`POST /api/restart`), the one Settings → About uses.
   // It answers before it re-execs and names no start identity, so the one to wait
-  // past is read from the backend first. It takes no removal lease into account
-  // either, so while the backend is removing a worktree (which a restart would cut
-  // mid `git worktree remove`) the page does not post it and says why.
+  // past is read from the backend first. The gateway refuses it while a worktree
+  // removal runs (the restart would cut its `git worktree remove` mid-way), and the
+  // page says so in its own words.
   async function requestRestart(): Promise<{ ok: boolean; error?: string; startId: string | null }> {
-    const { startId, refusal } = await api.restartState()
-    if (refusal) return { ok: false, error: refusal, startId }
-    const r = await api.postHost<{ ok?: boolean; error?: string }>(api.RESTART_PATH, {})
-    return { ok: r?.ok === true, error: r?.error, startId }
+    const startId = await api.gatewayStartId()
+    try {
+      const r = await api.postHost<{ ok?: boolean; error?: string }>(api.RESTART_PATH, {})
+      return { ok: r?.ok === true, error: r?.error, startId }
+    } catch (e: unknown) {
+      if (!api.restartHeldByRemoval(e)) throw e
+      return { ok: false, error: i18nT('pages.devFleetPage.restart_waits_for_removal'), startId }
+    }
   }
 
   async function restartGateway() {

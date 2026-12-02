@@ -43,10 +43,11 @@ from typing import Awaitable, Callable
 #: ``git worktree remove`` itself); a forgotten lease therefore expires on its own,
 #: while a live one never lapses mid-removal. The gateway refuses a NEW lease while a
 #: cutover is in flight or a start from its worktree is running in the gateway
-#: (``_POD_STARTS``), and the cutover refuses ``busy`` while any lease is live.
+#: (``_POD_STARTS``) or a restart of the gateway is under way, and the cutover refuses
+#: ``busy``, and every restart ``removal_in_progress``, while any lease is live.
 _REMOVAL_LEASE_TTL_SECS = 30.0
 _REMOVAL_LEASE_RENEW_SECS = _REMOVAL_LEASE_TTL_SECS / 3
-#: How long a LAPSED lease (expired without release) keeps blocking cutovers.
+#: How long a LAPSED lease (expired without release) keeps blocking cutovers and restarts.
 #: A lease lapses only when its holder stopped heartbeating — the holder died, or the
 #: gateway forgot it and refused renewal — and the holder may be inside its
 #: uninterruptible ``git worktree remove`` (60 s timeout) with no way to be told. Renewal is refused the moment the TTL passes (so a live holder learns the
@@ -117,8 +118,8 @@ def removal_in_progress() -> bool:
     """Gateway-local: whether any removal is (or may still be) under way — a live lease
     OR a lapsed one inside its grace barrier.
 
-    Any worktree, deliberately: a cutover restarts the whole gateway, and that restart
-    tree-kills every app backend, so a removal of ANY worktree must exclude it.
+    Any worktree, deliberately: a cutover restarts the whole gateway and a restart
+    tree-kills every app backend, so a removal of ANY worktree must exclude them both.
     """
     _sweep_removal_leases()
     return bool(_REMOVAL_LEASES)

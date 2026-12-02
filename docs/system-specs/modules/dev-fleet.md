@@ -376,7 +376,7 @@ routes, which name no app (app-kit-platform.md §52):
 | Route | Who | Purpose |
 |---|---|---|
 | `POST /api/gateway/live-target/cutover` | the page, with the dashboard owner's session | Make live, its staged cancel and Switch back: `{path, dry_run?, undo?, expected_staged?}`; a real cutover returns `start_id` for the restart handshake. Owner only: a teammate, an app token (Dev Fleet's own included) and every other caller are refused `403 owner_only` |
-| `POST /api/restart` | the page, with the dashboard owner's session | Restart, the one Settings → About uses: it drains running work and re-execs the gateway, which reads the pointer at its start, so with a stage pending it comes back on the staged checkout. It names no start identity and takes no removal lease into account, so the page reads the backend's `/api/health` first: its `start_id`, to wait for a different one, and its `restart_refusal`, which names a worktree removal this backend holds a lease for, in which case the page does not post and shows that text; a restart that re-execs in place keeps it, and the dashboard then reloads the tab itself on the `restarting` step |
+| `POST /api/restart` | the page, with the dashboard owner's session | Restart, the one Settings → About uses: it drains running work and re-execs the gateway, which reads the pointer at its start, so with a stage pending it comes back on the staged checkout. It names no start identity, so the page reads the backend's `/api/health` `start_id` first, to wait for a different one; a restart that re-execs in place keeps it, and the dashboard then reloads the tab itself on the `restarting` step. While a worktree removal holds a lease it answers `409 removal_in_progress`, and the page shows its own sentence for that code (`restart_waits_for_removal`) |
 | `GET /api/gateway/live-target` | the backend, with its app token | The pointer state `{live, staged, staged_cancel_available, previous, live_verified}` (`previous` is the pointer's validated one-level undo target, so the fleet's Undo banner needs no pointer read of its own; `live_verified` is false when `live` is the pointer's target taken on trust because a packaged gateway has no running checkout to compare it with); `pointer_broker.GatewayPointerBroker` is the client |
 | `POST`, `PUT`, `DELETE /api/gateway/live-target/removal-lease` | the backend, with its app token | Take (`{path}`), renew and release (`{token}`) the lease a removal holds across `git worktree remove`, so a cutover cannot land mid-deletion; refused while a cutover is in flight. The token is the capability to renew or release |
 
@@ -1952,7 +1952,9 @@ choose the gateway's next image. Instead:
 
 - **The cutover runs in the gateway** (core's `POST /api/gateway/live-target/cutover`
   → `gateway_cutover.cutover.make_live`, app-kit-platform.md §52), with the gateway's
-  own target check: a worktree of the repository the gateway runs from. Dev Fleet has
+  own target check: a worktree root of the repository the path belongs to, so a
+  packaged gateway and one that runs from another clone than `repo_path` keep Make
+  live. Dev Fleet has
   no cutover route of its own, so there is one lock, one latch and one lease registry.
   It refuses with `wrong_process` if it is ever invoked in a process that has a
   pointer provider installed (i.e. the backend).
@@ -2020,11 +2022,12 @@ choose the gateway's next image. Instead:
   while any lease is live — checked again under `_MAKE_LIVE_LOCK`, where no new lease
   can be granted, so the window is closed from both sides. A cutover's restart
   tree-kills the backend, which is why it must not land mid-removal. The page's Restart
-  is the dashboard's `POST /api/restart`, which a lease does not hold off, so the page
-  holds it off itself: the backend's `/api/health` answers `restart_refusal`
-  (`live.restart_refusal`) while `removal_lease` holds a lease in this process, and the
-  page then posts nothing and shows that text, as Dev Fleet's own restart refused
-  `busy`. From the other side, the lease route grants no lease while a restart of the
+  is the dashboard's `POST /api/restart`, which holds off for a lease on the gateway
+  side, as Dev Fleet's own restart refused `busy`: every in-gateway restart reads the
+  leases after its last await and claims with no await between
+  (`updates_apply._removal_refusal`), so `POST /api/restart`, Settings → About and the
+  updater included, answers `409 removal_in_progress` with a denied row while a lease
+  is live. From the other side, the lease route grants no lease while a restart of the
   gateway is under way, as the old restart's committed latch refused one, so a removal
   that would start during the restart's drain refuses itself instead. Three properties carry the design:
   - **A lease is a capability.** `POST {path}` returns an unguessable token

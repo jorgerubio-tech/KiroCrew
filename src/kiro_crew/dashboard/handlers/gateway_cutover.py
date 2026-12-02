@@ -1,7 +1,7 @@
 """The gateway's live-target routes, under ``/api/gateway/live-target``.
 
 The cutover (:mod:`kiro_crew.gateway_cutover`) points the gateway at another checkout
-of its own repository and restarts it into it. These routes are how a page and an app
+and restarts it into it. These routes are how a page and an app
 backend reach it; none names an app, so any app can use them, and none of them is the
 restart on its own: the restart is a step of the cutover, under its lock.
 
@@ -22,8 +22,8 @@ restart on its own: the restart is a step of the cutover, under its lock.
     A removal lease, held by a process across ``git worktree remove`` so a cutover
     cannot land mid-removal: ``POST {path}`` takes one and answers its capability
     (``{ok, granted, token}``), ``PUT {token}`` renews it (``{ok, renewed}``),
-    ``DELETE {token}`` releases it. A lease only delays a cutover, and lapses unless
-    renewed.
+    ``DELETE {token}`` releases it. A lease only delays a cutover or a restart, and
+    lapses unless renewed.
 
 The pointer and lease routes admit only an app token whose app holds the approved
 exact entry for that route (``=/api/gateway/live-target``,
@@ -252,6 +252,9 @@ async def api_gateway_removal_lease_take(request: web.Request) -> web.Response:
     from kiro_crew.gateway_cutover import cutover
 
     state = request.app.get("state")
+    # Read and granted with no await between, on the loop where every restart reads
+    # the leases before it claims (``updates_apply._removal_refusal``): a lease and a
+    # restart never both go ahead.
     restarting = state is not None and _restart_running(state)
     token = None if restarting else cutover.acquire_removal_lease(path)
     _audit(

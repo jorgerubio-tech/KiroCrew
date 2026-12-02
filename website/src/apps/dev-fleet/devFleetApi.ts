@@ -18,6 +18,7 @@
  * which already carries the status and the raw body: this module only needs the
  * error SHAPE, not that client's request pipeline.
  */
+import { apiErrorCode } from '../../api/apiError'
 import { toApiError } from '../../api/client'
 
 const BASE = '/apps/dev-fleet/api'
@@ -88,20 +89,24 @@ export function postHost<T = any>(path: typeof CUTOVER_PATH | typeof RESTART_PAT
 }
 
 /**
- * What a restart needs from the backend first: the live gateway's start identity now
- * (`POST /api/restart` names none, so the page waits for a different one), and the
- * backend's reason not to restart yet (it is removing a worktree, which a restart
- * would cut). Either is null when the backend reports none or cannot be read.
+ * The live gateway's start identity now: `POST /api/restart` names none, so the page
+ * waits for a different one. Null when the backend reports none or cannot be read.
  */
-export async function restartState(): Promise<{ startId: string | null; refusal: string | null }> {
+export async function gatewayStartId(): Promise<string | null> {
   try {
-    const j = await get<{ start_id?: unknown; restart_refusal?: unknown }>('/health')
+    const j = await get<{ start_id?: unknown }>('/health')
     const id = j?.start_id
-    return {
-      startId: typeof id === 'string' || typeof id === 'number' ? String(id) : null,
-      refusal: typeof j?.restart_refusal === 'string' && j.restart_refusal ? j.restart_refusal : null,
-    }
+    return typeof id === 'string' || typeof id === 'number' ? String(id) : null
   } catch {
-    return { startId: null, refusal: null }
+    return null
   }
+}
+
+/**
+ * Whether a refused restart was the gateway waiting out a worktree removal: it
+ * answers `POST /api/restart` with 409 `removal_in_progress` while one runs, since
+ * the restart would cut its `git worktree remove` mid-way.
+ */
+export function restartHeldByRemoval(e: unknown): boolean {
+  return apiErrorCode(e) === 'removal_in_progress'
 }

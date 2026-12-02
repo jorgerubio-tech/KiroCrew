@@ -40,10 +40,12 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     from kiro_crew.dashboard.handlers.updates_apply import _DEFERRED_RETRY_SECS  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_apply import WHEN_CANCEL  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_apply import WHEN_NEXT_START  # noqa: F401
+    from kiro_crew.dashboard.handlers.updates_apply import _audit_restart_denied  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_apply import _quiescence_of  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_apply import _read_force_flag  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_apply import _read_update_request  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_apply import _release_admission  # noqa: F401
+    from kiro_crew.dashboard.handlers.updates_apply import _removal_refusal  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_apply import _resolve_restart_target  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_apply import _restart_gateway  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_apply import _restart_running  # noqa: F401
