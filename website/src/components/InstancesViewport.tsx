@@ -51,7 +51,8 @@ import { useAppDispatch, useAppSelector, useAppStore } from '../store'
 import { clearPaneReady, removeWarm, setActiveId, setPaneReady, setUnread, setWarm, type RelayTab, type WarmConn } from '../store/instancesSlice'
 import InstanceTabBar, { visibleInstanceTabs, chainRows, useCrewPins, toggleCrewPin, useCrewSwitcherStableOrder, setStableOrder } from './InstanceTabBar'
 import { crewIconOf, useCrewIcons } from './crewIcons'
-import { isEmbeddableLoopbackOrigin, parseLoopbackOriginPort, resolveTunnelOrigin } from '../lib/tunnelOrigin'
+import { isEmbeddableLoopbackOrigin, parseLoopbackOriginPort, resolvePaneBySource, resolveTunnelOrigin } from '../lib/tunnelOrigin'
+import { usePaneRelayCapability } from './usePaneRelayCapability'
 import {
   CURSOR_AWAY_CANCEL_TYPE,
   CURSOR_AWAY_RESULT_TYPE,
@@ -88,12 +89,13 @@ import { OPEN_RELAY_CREW_PARAM, paneRelayCrews, pickRelayFromPane } from '../lib
 import { relayPaneBridge } from '../lib/relayCrewPanes'
 import { LINUX_CAPTION_CONTROLS_WIDTH, LINUX_CAPTION_RESERVE_PX, TRAFFIC_LIGHT_INSET_PX, winDragReservePx } from '../lib/electron'
 import { isEmbeddedPane } from '../lib/embedded'
-import { PANE_ACTIVE_SLOT_TYPE, PANE_SLOT_HINT_PARAM, readPaneSlot, rememberPaneSlot } from '../lib/paneLastSlot'
+import { PANE_ACTIVE_SLOT_TYPE, readPaneSlot, rememberPaneSlot } from '../lib/paneLastSlot'
 import ErrorNotice from './ErrorNotice'
 import { errMessage } from '../utils/thunkError'
 import { reportInstanceFailure } from '../utils/instanceFailureReport'
 import { instancesPollInterval } from '../utils/instancesDisabled'
 import { canProbePanePort, panePortUrl, probePanePort, sshForwardCommand, type PanePortProbe } from '../utils/panePortProbe'
+import { loopbackPaneUrl, relayPaneUrl } from '../utils/instancePaneRelayUrl'
 import type { ErrorReport } from '../utils/errorReport'
 import { isElectron, isLinuxFramelessElectron, isWinElectron } from '../lib/electron'
 import type { DragGap } from '../lib/dragGaps'
@@ -299,6 +301,30 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
   // postMessage listener) always sees the latest ports without re-subscribing.
   const warmRef = useRef(warm)
   warmRef.current = warm
+
+  // The pane relay (RFC rfc-remote-crew-pane-relay): a non-loopback dashboard can
+  // open a pane ONLY through the relay, and only once a capability is minted for
+  // it. The hub origin cannot embed a loopback pane (the server's CSP frame-src
+  // admits only a loopback set), so on a non-loopback origin with the setting on
+  // the pane loads from `/instance-pane/<cap>/` instead. Computed here (early) so
+  // the mint/renewal hook and its handles are available to every pane-relay use
+  // below, including the downward postMessage targets.
+  const nonLoopbackOrigin = !isEmbeddableLoopbackOrigin(
+    window.location.protocol,
+    window.location.hostname,
+  )
+  const paneRelayEnabled = instancesQuery.data?.pane_relay === true
+  const paneRelayAvailable = nonLoopbackOrigin && paneRelayEnabled
+  // Mint/renew capabilities and get the relay handles (identity + downward
+  // targetOrigin). The hook owns the per-attempt, generation-binding and renewal
+  // logic; see usePaneRelayCapability.
+  const { isRelayPaneId, paneTargetOrigin } = usePaneRelayCapability(
+    warm,
+    warmRef,
+    paneRelayAvailable,
+    dispatch,
+  )
+
   // Read inside the message listener rather than closed over: the listener is
   // registered once, and only the ACTIVE pane may speak for the window's chrome.
   const activeIdRef = useRef(activeId)
@@ -539,9 +565,9 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
         const el = iframeRefs.current.get(parentId)
         const w = warmRef.current[parentId]
         if (el?.contentWindow && w) {
-          // Addressed to the pane's exact loopback origin, never '*': the same
-          // rule every other downward post here follows.
-          const origin = `${window.location.protocol}//${window.location.hostname}:${w.port}`
+          // Addressed to the pane's exact origin, never '*': the hub origin for a
+          // relay pane, the loopback port for a direct one (paneTargetOrigin).
+          const origin = paneTargetOrigin(parentId, w.port)
           try {
             el.contentWindow.postMessage(
               {
@@ -558,7 +584,7 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
         }
       }
     },
-    [queryClient, dispatch],
+    [queryClient, dispatch, paneTargetOrigin],
   )
 
   // Pre-mint + warm one connected instance without surfacing it. Cheap when the
@@ -629,7 +655,22 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
       const data = e.data
       if (!data || typeof data !== 'object') return
       const portToId = currentPortToId()
-      const id = resolveTunnelOrigin(e.origin, portToId)
+      // Attribute by the SENDING WINDOW first (event.source === the pane iframe's
+      // contentWindow), which a different pane cannot forge. This is the only
+      // reliable key on the relay path, where every pane shares the hub origin so
+      // event.origin cannot tell two panes apart. The origin is checked as a
+      // second condition inside resolvePaneBySource (hub origin for a relay pane,
+      // loopback port for a direct one). Fall back to the loopback-origin map only
+      // when the source is not a known iframe -- it never is for a relay pane, and
+      // for a direct pane the two agree.
+      const id =
+        resolvePaneBySource(
+          e.source,
+          e.origin,
+          iframeRefs.current,
+          portToId,
+          (paneId: string) => isRelayPaneId(paneId),
+        ) ?? resolveTunnelOrigin(e.origin, portToId)
       if (!id) {
         // A readiness or boot announce from a loopback origin this parent does
         // not currently map to a warm pane is the handshake being dropped on
@@ -680,6 +721,20 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
           dispatch(setActiveId(id))
         })
       } else if (data.type === 'mc-auth-expired') {
+        // Relay path: there is no per-pane token to re-mint; a 403 means the
+        // capability itself expired or went stale (a rebuilt forward). Drop it so
+        // the mint effect re-mints against the current generation on its next pass.
+        // srcFor keys on the capability, so clearing it reloads the pane onto the
+        // fresh URL once the new capability lands.
+        const relayCur = warmRef.current[id]
+        if (relayCur?.relayCapability) {
+          dispatch(setWarm({
+            id,
+            conn: { ...relayCur, relayCapability: undefined, relayCapabilityPort: undefined, relayCapabilityExpiresAt: undefined },
+          }))
+          paneLog('relay-cap-dropped', { id })
+          return
+        }
         // Reactive recovery: the embedded dashboard reported an expired session.
         // Force a fresh mint and reload its iframe rather than letting it show
         // the in-pane paste-token banner. No foreground guard here — the active
@@ -971,7 +1026,7 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [dispatch, refreshToken, canRefreshNow, currentPortToId, stopPaneCursorWatch, adoptChainedCrew, syncScrollTouch])
+  }, [dispatch, refreshToken, canRefreshNow, currentPortToId, isRelayPaneId, stopPaneCursorWatch, adoptChainedCrew, syncScrollTouch])
 
   // Proactive refresh: when an embedded token passes REFRESH_AT_ELAPSED_FRAC of
   // its TTL, re-mint and reload that iframe ahead of the cap. Skips the active
@@ -1072,16 +1127,9 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
   const warmPorts = useMemo(() => Object.values(warm).map(w => w.port), [warm])
   const paneForwardPending = usePaneForwardPending(warmPorts)
   const activeForwardPending = activeWarmPort !== undefined && paneForwardPending(activeWarmPort)
-  // The dashboard's own origin cannot embed a loopback pane: the server's CSP
-  // `frame-src` permits only a specific loopback (protocol, host) set, so a
-  // dashboard served on an HTTPS reverse proxy, a tunnel origin, an [::1]
-  // address, or an https `*.localhost` host (none of which the CSP admits) has
-  // the browser refuse the frame before any gateway check runs. Detected up
-  // front from the parent's own protocol+hostname so the watchdog never arms
-  // and the render shows an honest card instead of mounting a doomed iframe and
-  // waiting out the 15s timeout only to assert "the tunnel looks connected" —
-  // which no gateway check contradicts.
-  const nonLoopbackOrigin = !isEmbeddableLoopbackOrigin(window.location.protocol, window.location.hostname)
+  // (`nonLoopbackOrigin`, `paneRelayAvailable` and usePaneRelayCapability are
+  // declared up near warmRef so the relay handles reach the earlier handlers.)
+
   // The watchdog's countdown is anchored to the identity of the LOAD — (id, port,
   // reloadSeq) — and NOT to the iframe src. A token re-mint also changes the src,
   // but the token is deliberately ABSENT from the deps below, so a re-mint neither
@@ -1405,25 +1453,31 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
     (id: string) => {
       const w = warm[id]
       if (!w) { delete srcCacheRef.current[id]; return '' }
-      const load = `${w.port}|${w.token}|${reloadSeq[id] || 0}`
+      // The capability is in the load key so minting one (relay path) re-derives
+      // the src and reloads the pane onto the relay URL.
+      const load = `${w.port}|${w.token}|${w.relayCapability || ''}|${reloadSeq[id] || 0}`
       const cached = srcCacheRef.current[id]
       if (cached?.load === load) return cached.src
-      // Use the parent dashboard's OWN hostname (not a hardcoded 127.0.0.1) so
-      // the iframe is same-site with the parent, so SameSite=Lax auth cookies
-      // ride the iframe's subrequests. The scheme stays http: the gateway binds
+      // Loopback path: use the parent dashboard's OWN hostname (not a hardcoded
+      // 127.0.0.1) so the iframe is same-site with the parent and SameSite=Lax auth
+      // cookies ride its subrequests. The scheme stays http: the gateway binds
       // plain http on the SSH-forwarded loopback port, and http://127.0.0.1 /
       // http://localhost are trustworthy origins the browser exempts from
-      // mixed-content blocking even under an https parent — minting the parent's
-      // https here would instead fail the TLS handshake against the plain-http
-      // forwarded port and never load. Non-loopback origins never reach here:
-      // the pane is not mounted for them (see nonLoopbackOrigin).
+      // mixed-content blocking even under an https parent. A non-loopback origin
+      // reaches here only on the relay path below (a capability is minted and the
+      // pane mounts); without the relay it is not mounted (see paneRelayAvailable).
       const hint = readPaneSlot(id)
-      const src = `http://${window.location.hostname}:${w.port}/?token=${encodeURIComponent(w.token)}`
-        + (hint ? `&${PANE_SLOT_HINT_PARAM}=${encodeURIComponent(hint)}` : '')
+      // On a non-loopback origin with the relay on and a capability minted, the
+      // pane loads from the hub's OWN origin under the capability prefix (no token;
+      // the hub holds the remote session itself). Otherwise it loads from the
+      // loopback forward port exactly as before -- byte-identical on loopback.
+      const src = paneRelayAvailable && w.relayCapability
+        ? relayPaneUrl({ capability: w.relayCapability, slot: hint || undefined })
+        : loopbackPaneUrl(window.location.hostname, { port: w.port, token: w.token, slot: hint || undefined })
       srcCacheRef.current[id] = { load, src }
       return src
     },
-    [warm, reloadSeq],
+    [warm, reloadSeq, paneRelayAvailable],
   )
 
   // Build the switcher model relayed to the embedded pane `id`: the full tab
@@ -1489,14 +1543,15 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
     [instancesQuery.data, warm, unread, activeId, macInset, winInset, linuxInset, winCaptionReserve, focusMode, pinnedCrews, crewIcons, relayCrews, relayCrewsFailed, relayTabs, relayActive, stableOrder, chatCompleteNotify],
   )
 
-  // Post the model into one embedded pane, addressed to its exact loopback
-  // origin (never '*') so it can't leak to an unexpected frame.
+  // Post the model into one embedded pane, addressed to its exact origin (never
+  // '*') so it can't leak to an unexpected frame: the hub origin for a relay
+  // pane, the loopback port for a direct one (paneTargetOrigin).
   const postModelTo = useCallback(
     (id: string) => {
       const el = iframeRefs.current.get(id)
       const w = warm[id]
       if (!el?.contentWindow || !w) return
-      const origin = `${window.location.protocol}//${window.location.hostname}:${w.port}`
+      const origin = paneTargetOrigin(id, w.port)
       // A frame still on about:blank inherits THIS origin, so the post below is
       // rejected with a target-origin mismatch. Chromium reports that as a
       // console error rather than an exception, so the catch cannot see it —
@@ -1512,7 +1567,7 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
         paneLog('post-model-threw', { id, origin, frame, error: (err as Error)?.message || 'unknown' })
       }
     },
-    [warm, buildModelFor],
+    [warm, buildModelFor, paneTargetOrigin],
   )
   postModelToRef.current = postModelTo
 
@@ -1526,14 +1581,14 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
       const el = iframeRefs.current.get(id)
       const w = warm[id]
       if (!el?.contentWindow || !w) return
-      const origin = `${window.location.protocol}//${window.location.hostname}:${w.port}`
+      const origin = paneTargetOrigin(id, w.port)
       try {
         el.contentWindow.postMessage({ type: 'mc-embedded-ack', v: 1 }, origin)
       } catch {
         /* frame mid-navigation — the pane's next re-announce re-triggers this */
       }
     },
-    [warm],
+    [warm, paneTargetOrigin],
   )
   postAckToRef.current = postAckTo
   instancesRef.current = instancesQuery.data?.instances ?? []
@@ -1562,10 +1617,14 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
   // not announced readiness (a late `mc-embedded-ready` clears the alarm).
   const activeTimedOut = activeId !== null && !!timedOut[activeId] && !activeReady
   // A non-loopback origin with a remote tab active takes the dedicated card
-  // (below) rather than the loading/error panel, and suppresses the iframe
-  // mount entirely so the watchdog never arms. `nonLoopbackOrigin` is computed
-  // once above (near the watchdog effect).
-  const showNonLoopbackCard = nonLoopbackOrigin && activeId !== null
+  // (below) rather than the loading/error panel, and suppresses the iframe mount
+  // so the watchdog never arms -- UNLESS the relay is serving this pane. With the
+  // pane relay on, the active tab's pane mounts through the hub origin once its
+  // capability is minted, so the card yields to it; it still stands while the
+  // relay is off, or before a capability is minted, to say what to do.
+  const activeHasRelayPane =
+    paneRelayAvailable && activeId !== null && !!warm[activeId]?.relayCapability
+  const showNonLoopbackCard = nonLoopbackOrigin && activeId !== null && !activeHasRelayPane
   // `showPanel`/`showLoading` keep the plain derivation the gates below read —
   // the empty-warm early return and the `showLoading` overlay both depend on
   // `showPanel`, so the card must not zero it. The card instead wins at render
@@ -1673,11 +1732,17 @@ export default function InstancesViewport({ macInset = false }: { macInset?: boo
       className="absolute inset-0 bg-bg"
       style={{ display: activeId === null ? 'none' : 'block', zIndex: 1 }}
     >
-      {/* On a non-loopback origin the browser refuses the pane frame, so mount
-          no iframe at all: a doomed frame would only arm the 15s watchdog and
-          end at a "tunnel looks connected" error. The honest card below says
-          what to do instead. */}
-      {!nonLoopbackOrigin && warmIds.filter(id => !paneForwardPending(warm[id].port)).map(id => (
+      {/* On a non-loopback origin the browser cannot reach the loopback forward
+          port, so the pane mounts only on the relay path -- and only once a
+          capability is minted for it (srcFor then returns the hub-origin relay
+          URL). Without the relay, no iframe is mounted: a doomed loopback frame
+          would only arm the 15s watchdog and end at a "tunnel looks connected"
+          error, and the card below says what to do instead. On a loopback origin
+          every warm pane mounts exactly as before. */}
+      {warmIds
+        .filter(id => !paneForwardPending(warm[id].port))
+        .filter(id => !nonLoopbackOrigin || (paneRelayAvailable && !!warm[id].relayCapability))
+        .map(id => (
         // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- onLoad is a document-load lifecycle hook: it posts the model handshake once the pane's document exists. Not a user interaction, and nothing here needs a keyboard path — the pane's own SPA owns focus once loaded.
         <iframe
           // reloadSeq in the key forces a remount (= reload) on Retry even when

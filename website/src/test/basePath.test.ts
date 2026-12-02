@@ -8,6 +8,7 @@ import {
   installBasePathDomShims,
   installBasePathShims,
   rebaseUrl,
+  resolveRuntimeBasePath,
   routerBasename,
   toBasePath,
   withBase,
@@ -86,6 +87,39 @@ describe('stock build', () => {
     const before = { ...win }
     expect(installBasePathShims(win as never)).toBe(false)
     expect(win).toEqual(before)
+  })
+})
+
+describe('resolveRuntimeBasePath (pane relay runtime base, RFC Phase 2b)', () => {
+  it('returns the capability prefix when the pane is served through the relay', () => {
+    // The SAME bundle is served at /instance-pane/<cap>/ on the hub origin; its
+    // root-relative calls must resolve under that prefix, not escape to the hub.
+    expect(resolveRuntimeBasePath('/instance-pane/CAP123/', '')).toBe('/instance-pane/CAP123')
+    expect(resolveRuntimeBasePath('/instance-pane/CAP123/chat/x', '')).toBe('/instance-pane/CAP123')
+    expect(resolveRuntimeBasePath('/instance-pane/CAP123', '')).toBe('/instance-pane/CAP123')
+  })
+
+  it('falls back to the build base off the relay prefix (loopback byte-identical)', () => {
+    expect(resolveRuntimeBasePath('/', '')).toBe('')
+    expect(resolveRuntimeBasePath('/chat/abc', '')).toBe('')
+    // A sub-path build keeps its build base when not relayed.
+    expect(resolveRuntimeBasePath('/proxy/kc/chat', '/proxy/kc')).toBe('/proxy/kc')
+  })
+
+  it('ignores a relay prefix with no capability segment', () => {
+    expect(resolveRuntimeBasePath('/instance-pane/', '')).toBe('')
+    expect(resolveRuntimeBasePath('/instance-pane', '')).toBe('')
+  })
+
+  it('a pane-relay runtime base makes every transport rebase under the prefix', () => {
+    const base = resolveRuntimeBasePath('/instance-pane/CAP/', '')
+    // The API, asset and WebSocket URLs the SPA builds root-relative now resolve
+    // under the capability prefix instead of the hub root.
+    expect(withBase('/api/sessions', base)).toBe('/instance-pane/CAP/api/sessions')
+    expect(withBase('/assets/app.js', base)).toBe('/instance-pane/CAP/assets/app.js')
+    expect(rebaseUrl('wss://host/api/ws', 'host', base)).toBe('wss://host/instance-pane/CAP/api/ws')
+    // A third-party origin is never rewritten.
+    expect(rebaseUrl('https://other/api', 'host', base)).toBe('https://other/api')
   })
 })
 

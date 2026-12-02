@@ -29,6 +29,21 @@ import type { CrewIconKey } from '../components/crewIcons'
 export interface WarmConn {
   port: number
   token: string
+  /** A minted pane-relay capability (RFC rfc-remote-crew-pane-relay), set only when
+   *  the dashboard is on a non-loopback origin and the pane relay is on: the pane
+   *  then loads from the hub's own origin under `/instance-pane/<capability>/`
+   *  instead of the loopback forward port. Absent on the loopback path, which is
+   *  unchanged. Not the peer relay-client feature (lib/relayCrewPanes.ts). */
+  relayCapability?: string
+  /** The forward `port` the `relayCapability` was minted against. A capability is
+   *  bound to one forward generation; the gateway rebuilds the forward on a new
+   *  port, so a capability whose `relayCapabilityPort` no longer equals `port` is
+   *  stale and must be re-minted before the pane can load. */
+  relayCapabilityPort?: number
+  /** Epoch-ms deadline after which `relayCapability` is expired and must be
+   *  re-minted. Set from the mint's `expires_in_secs`; the viewport renews a few
+   *  seconds ahead of it so a long-lived pane never loads a dead capability. */
+  relayCapabilityExpiresAt?: number
 }
 
 /** What a crew's pane opens once it is ready: a session (`key`, a crew deep link) or a bot's

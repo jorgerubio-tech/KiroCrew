@@ -62,6 +62,19 @@ if TYPE_CHECKING:
 #: The manager's own logger: this code logs under the facade module's name.
 logger = logging.getLogger("kiro_crew.instances.ssh_tunnel_manager")
 
+#: The ONLY request headers ``proxy_request`` lets a caller forward to the remote.
+#: It must stay this small: the credential and the Host/Origin/Cookie are built by
+#: ``_peer_headers_for`` (which owns the manager session), so a header a caller
+#: could set here can never overwrite one of those. Range/If-Range let the relay
+#: pass a browser's media range through for a 206. ``Forwarded`` lets the pane
+#: relay mark its upstream request as RELAYED so the remote's
+#: ``is_direct_local_request`` fails closed (the request rides a forward from
+#: loopback, but it is NOT a direct local owner request): the gate keys on the
+#: presence of a forwarding header, and this is the only safe DIRECTION to move it
+#: -- toward MORE restriction on the remote, never less. Adding anything else
+#: risks letting a caller inject a header the credential path is supposed to own.
+_CALLER_FORWARDABLE_HEADERS = frozenset({"range", "if-range", "forwarded"})
+
 
 #: Refusal codes an OLDER importer answers when a bundle is past the size
 #: ceilings it enforces. ``send_session_bundle`` resends such a bundle once
@@ -575,6 +588,89 @@ async def _prime_peer_session(self: SshTunnelManager, instance_id: str) -> None:
         return
 
 
+#: Bounds on a relayed pane WebSocket. The pane's live-events / STT / terminal
+#: sockets are small-framed; a large cap would let one socket buffer unbounded hub
+#: memory. The idle timeout closes a socket the remote stopped feeding.
+#: shortcut: 4 MiB per frame, 5 min idle; raise only if a real pane socket needs
+#: a larger frame (the dashboard's own ws uses small JSON frames).
+_WS_MAX_MSG_BYTES = 4 * 1024 * 1024
+_WS_IDLE_TIMEOUT_SECS = 300.0
+
+
+@contextlib.asynccontextmanager
+async def proxy_websocket(
+    self: SshTunnelManager,
+    instance_id: str,
+    path: str,
+    *,
+    protocols: "tuple[str, ...]" = (),
+    params: "list[tuple[str, str]] | None" = None,
+):
+    """Open a WebSocket to a connected peer's gateway over the forward; yield the
+    live upstream client WebSocket.
+
+    Same credential rules as :meth:`proxy_request` -- the target is the loopback
+    end of the already-open forward (never a peer-supplied host), the token
+    travels as the port-scoped cookie and never leaves this object, and the
+    forward is revalidated immediately before the dial. The pane's live-events,
+    STT and terminal sockets ride this. The caller (the relay route) pumps frames
+    between this upstream socket and the browser socket; this method only
+    establishes the authenticated upstream.
+
+    Frame size is capped (``_WS_MAX_MSG_BYTES``) and the dial carries the
+    browser's requested subprotocols so the remote can select one. Failures raise
+    :class:`ProxyRequestError` with a suggested ``http_status``.
+    """
+    try:
+        url, cookie_name = self._peer_target(instance_id, path)
+    except _PeerUnavailable as e:
+        raise _unavailable_ws(e) from None
+    stamp = self._peer_forward_stamp(instance_id)
+    try:
+        headers = await self._peer_headers_for(instance_id, url, cookie_name, stamp)
+    except _PeerUnavailable as e:
+        raise _unavailable_ws(e) from None
+    # Mark the upstream WebSocket as RELAYED (not a direct local owner request) so
+    # the remote's ``is_direct_local_request`` fails closed, the same marker the
+    # HTTP relay path attaches. The gate keys on a forwarding header's presence.
+    headers.setdefault("Forwarded", "for=unknown")
+    tmo = aiohttp.ClientTimeout(total=None, sock_connect=_PROXY_CONNECT_TIMEOUT, sock_read=None)
+    session = aiohttp.ClientSession(timeout=tmo)
+    try:
+        ws = await session.ws_connect(
+            url,
+            params=params,
+            headers=headers,
+            protocols=protocols,
+            max_msg_size=_WS_MAX_MSG_BYTES,
+            autoping=True,
+            heartbeat=None,
+        )
+    except Exception as e:  # handshake rejected, connection refused, timeout
+        await session.close()
+        logger.info(
+            "proxy_websocket to %s failed to open (%s)",  # never the token or path secret
+            instance_id,
+            type(e).__name__,
+        )
+        raise ProxyRequestError(
+            "proxy_ws_unreachable",
+            f"peer did not accept the websocket ({type(e).__name__})",
+            http_status=502,
+        ) from None
+    try:
+        yield ws
+    finally:
+        await ws.close()
+        await session.close()
+
+
+def _unavailable_ws(exc: _PeerUnavailable) -> ProxyRequestError:
+    if exc.kind == "not_connected":
+        return ProxyRequestError("proxy_peer_not_connected", exc.message, http_status=503)
+    return ProxyRequestError("proxy_no_credential", exc.message, http_status=503)
+
+
 @contextlib.asynccontextmanager
 async def proxy_request(
     self: SshTunnelManager,
@@ -582,11 +678,22 @@ async def proxy_request(
     method: str,
     path: str,
     *,
-    params: "dict[str, str] | None" = None,
+    params: "dict[str, str] | list[tuple[str, str]] | None" = None,
     data: bytes | None = None,
     content_type: str = "",
+    extra_request_headers: "dict[str, str] | None" = None,
+    remint_on_auth_failure: bool = True,
 ):
     """Open *path* on a connected peer's gateway; yield the live response.
+
+    ``remint_on_auth_failure`` (default True) keeps the chat proxy's behaviour: a
+    peer 401/403 is read as this hub's credential failing, so the token is
+    re-minted once and a persistent refusal becomes ``proxy_unauthorized`` (502)
+    rather than a bare peer 401. The pane relay passes ``False``: it forwards a
+    whole dashboard SPA, whose routine 401/403 answers (e.g. a feature disabled
+    on the remote) are the remote's own reply the browser must see, not a sign
+    the hub's credential broke -- re-minting there would force a needless SSH
+    re-mint and mask the remote's coded status behind a 502.
 
     The generic carrier for remote-crew chat (design: remote-crew-chat).
     Runs entirely over the already-open forward — **no SSH spawn** — and
@@ -636,6 +743,15 @@ async def proxy_request(
             raise _unavailable(e) from None
         if content_type:
             headers["Content-Type"] = content_type
+        # Extra request headers the CALLER vouches are safe to forward (the pane
+        # relay forwards the browser's Range so the remote media handler can
+        # answer a 206). These are set AFTER _peer_headers_for, which owns the
+        # credential, so a caller can never use this to overwrite the Host, the
+        # cookie or the Origin -- those names are not accepted here.
+        if extra_request_headers:
+            for _name, _value in extra_request_headers.items():
+                if _name.lower() in _CALLER_FORWARDABLE_HEADERS:
+                    headers[_name] = _value
         session = aiohttp.ClientSession(timeout=tmo)
         try:
             resp = await session.request(
@@ -682,7 +798,7 @@ async def proxy_request(
                 f"peer did not answer ({type(e).__name__})",
                 http_status=502,
             ) from None
-        if resp.status in (401, 403):
+        if resp.status in (401, 403) and remint_on_auth_failure:
             try:
                 origin_refused = await _origin_refused(resp)
             finally:

@@ -16,7 +16,41 @@
  */
 
 /** `import.meta.env.BASE_URL` without its trailing slash; `''` at the root. */
-export const BASE_PATH: string = toBasePath(import.meta.env.BASE_URL)
+export const BUILD_BASE_PATH: string = toBasePath(import.meta.env.BASE_URL)
+
+/** The prefix a relayed pane is served under (RFC rfc-remote-crew-pane-relay). */
+const PANE_RELAY_PREFIX = '/instance-pane/'
+
+/**
+ * The base path to use at RUNTIME, which differs from the build-time base only
+ * for a relayed pane. The dashboard SPA is built once with a fixed base
+ * ({@link BUILD_BASE_PATH}, usually `''`), but the SAME bundle is also served
+ * through the pane relay at `/instance-pane/<capability>/` on the hub's own
+ * origin. There its root-relative calls (`/api`, `/assets`, the WebSocket) would
+ * escape the capability prefix and hit the hub instead of being relayed, so the
+ * base must be read from the URL the bundle was actually loaded at, not baked in.
+ *
+ * When this document's path is under the relay prefix, the runtime base is
+ * `/instance-pane/<capability>` (the first two segments); otherwise it is the
+ * build-time base. Computed once at module load from `window.location`.
+ */
+export function resolveRuntimeBasePath(
+  pathname: string = typeof window === 'undefined' ? '/' : window.location.pathname,
+  buildBase: string = BUILD_BASE_PATH,
+): string {
+  if (pathname.startsWith(PANE_RELAY_PREFIX)) {
+    const capability = pathname.slice(PANE_RELAY_PREFIX.length).split('/', 1)[0]
+    if (capability) return `${PANE_RELAY_PREFIX}${capability}`.replace(/\/$/, '')
+  }
+  return buildBase
+}
+
+/**
+ * The effective base path: the runtime base for a relayed pane, else the
+ * build-time base. Every base-path helper and the boot shims read this, so the
+ * relayed pane and the stock dashboard share one value.
+ */
+export const BASE_PATH: string = resolveRuntimeBasePath()
 
 /** Turn Vite's `BASE_URL` (`/` or `/a/b/`) into the `/a/b` form, `''` for root. */
 export function toBasePath(baseUrl: string | undefined): string {
