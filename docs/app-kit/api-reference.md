@@ -3381,6 +3381,13 @@ route all the same.
   directory the operator owns, holding the package. Refusals come back as `ok: false`
   with a `code`; `dry_run` answers the `plan` without changing anything.
 
+A page that restarts the Gateway on its own (to apply a build, say) calls the restart
+Settings → About uses: declare `=/api/restart` and `POST /api/restart` with the person's
+session. It answers `{ok: true, status: "restarting"}` before it restarts, refuses your
+app's token whatever you declare, and admits the owner and a Shared Crew teammate, as it
+always has. It names no start identity; the dashboard reloads the tab once the Gateway is
+back.
+
 ### Verified download (`ctx.verified_download`)
 
 Level 20. One file your app installs from the internet (a compiler, an engine archive),

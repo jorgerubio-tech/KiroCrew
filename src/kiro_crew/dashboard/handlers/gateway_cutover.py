@@ -236,8 +236,10 @@ async def api_gateway_removal_lease_take(request: web.Request) -> web.Response:
     """POST /api/gateway/live-target/removal-lease — ``{path}``; ``{ok, granted, token}``.
 
     Refused (``granted: false``, a normal answer) while a cutover is in flight or has
-    committed, while a start from that checkout runs here, and at the cap on
-    outstanding leases. The token is the capability that renews or releases it.
+    committed, while a restart of the gateway is under way (``POST /api/restart``
+    re-execs it, and its successor reaps every app backend, so a removal started now
+    would be cut mid-way), while a start from that checkout runs here, and at the cap
+    on outstanding leases. The token is the capability that renews or releases it.
     """
     refused = await _exact_app_refusal(request, LEASE_OPERATION, LEASE_PATH)
     if refused is not None:
@@ -246,9 +248,12 @@ async def api_gateway_removal_lease_take(request: web.Request) -> web.Response:
     if err is not None:
         return err
     assert path is not None
+    from kiro_crew.dashboard.handlers.updates_apply import _restart_running
     from kiro_crew.gateway_cutover import cutover
 
-    token = cutover.acquire_removal_lease(path)
+    state = request.app.get("state")
+    restarting = state is not None and _restart_running(state)
+    token = None if restarting else cutover.acquire_removal_lease(path)
     _audit(
         request,
         LEASE_OPERATION,

@@ -625,13 +625,20 @@ async def api_health(request: web.Request) -> web.Response:
     # a burst of polls costs one service-manager read.
     # None-safe: a platform that cannot report identity returns None here and
     # the frontend degrades to reload-on-first-response instead of hanging.
-    return web.json_response({"status": "ok", "start_id": await live._cached_gateway_start_id()})
+    # ``restart_refusal`` is why the page must not restart now (this process is
+    # mid worktree removal), or None; the page reads it before it restarts.
+    return web.json_response(
+        {
+            "status": "ok",
+            "start_id": await live._cached_gateway_start_id(),
+            "restart_refusal": live.restart_refusal(),
+        }
+    )
 
 
-# NOT here: the make-live and restart-gateway handlers. Both reach the live-target
-# pointer (or the cutover latch that guards it), which this sandboxed backend must
-# never touch — see gateway_routes.py, where they run in the gateway process behind
-# the dashboard owner's own request.
+# NOT here: Make live and Restart. Both reach the live-target pointer or the gateway's
+# own process, which this sandboxed backend must never touch: the page calls the
+# gateway's core routes for them with the dashboard owner's own session.
 
 
 __all__ = (

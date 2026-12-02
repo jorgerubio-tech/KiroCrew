@@ -314,7 +314,7 @@ export default function DevFleetPage() {
   const [confirmReq, setConfirmReq] = useState<{ title: string; desc: ReactNode; confirmLabel?: string; cancelLabel?: string; danger?: boolean; width?: number; resolve: (v: boolean) => void } | null>(null)
   const [restarting, setRestarting] = useState(false)
   // A cutover is dangerous BEFORE `restarting` goes true: makeLive() awaits the
-  // /make-live POST, and that request stages the live-target pointer and issues the
+  // cutover POST, and that request stages the live-target pointer and issues the
   // daemon-reload. A Restart fired inside that window can tear the gateway down
   // between the write and the reload, leaving persisted and loaded unit state
   // inconsistent. `restarting` only covers the wait AFTER the POST returns, so
@@ -330,7 +330,7 @@ export default function DevFleetPage() {
   const liveStateUnknown = fleet?.live_state_known === false
   // The worktree a cutover is staged onto (live-target pointer written, gateway
   // not yet restarted into it), but only while the backend would ACCEPT the
-  // pointer-only cancel: on a drivable host /make-live refuses it
+  // pointer-only cancel: on a drivable host the cutover refuses it
   // (staged_cutover_pending), so offering the control there would promise a
   // cancel that never happens. staged_cancel_available comes from the same
   // predicate the backend's cancel branch uses; absent (older backend) fails
@@ -531,15 +531,15 @@ export default function DevFleetPage() {
             notify(i18nT('pages.devFleetPage.build_finished_restarting_gateway'), { type: 'success' })
             setRestarting(true)
             setGatewayError(null)
-            api.postGateway<{ ok?: boolean; error?: string; start_id?: string | null }>('/restart-gateway', {})
+            requestRestart()
               .then(async (r) => {
-                if (!r?.ok) {
-                  const msg = r?.error || i18nT('pages.devFleetPage.restart_failed')
+                if (!r.ok) {
+                  const msg = r.error || i18nT('pages.devFleetPage.restart_failed')
                   notify(msg, { type: 'error' })
                   setGatewayError(msg)
                   setRestarting(false)
                 } else {
-                  await awaitGatewayBack(r.start_id ?? null)
+                  await awaitGatewayBack(r.startId)
                 }
               })
               .catch((e: unknown) => {
@@ -935,6 +935,18 @@ export default function DevFleetPage() {
     setGatewayError(timedOut)
   }
 
+  // The dashboard's own restart (`POST /api/restart`), the one Settings → About uses.
+  // It answers before it re-execs and names no start identity, so the one to wait
+  // past is read from the backend first. It takes no removal lease into account
+  // either, so while the backend is removing a worktree (which a restart would cut
+  // mid `git worktree remove`) the page does not post it and says why.
+  async function requestRestart(): Promise<{ ok: boolean; error?: string; startId: string | null }> {
+    const { startId, refusal } = await api.restartState()
+    if (refusal) return { ok: false, error: refusal, startId }
+    const r = await api.postHost<{ ok?: boolean; error?: string }>(api.RESTART_PATH, {})
+    return { ok: r?.ok === true, error: r?.error, startId }
+  }
+
   async function restartGateway() {
     const ok = await askConfirm(i18nT('pages.devFleetPage.restart_gateway_2'),
       // With a stage pending, a restart COMPLETES the cutover: the gateway
@@ -948,14 +960,14 @@ export default function DevFleetPage() {
     setRestarting(true)
     setGatewayError(null)
     try {
-      const r = await api.postGateway<{ ok?: boolean; error?: string; start_id?: string | null }>('/restart-gateway', {})
-      if (!r?.ok) {
-        const msg = r?.error || i18nT('pages.devFleetPage.restart_failed')
+      const r = await requestRestart()
+      if (!r.ok) {
+        const msg = r.error || i18nT('pages.devFleetPage.restart_failed')
         notify(msg, { type: 'error' }); setGatewayError(msg); setRestarting(false); return
       }
       // Wait for the NEW process (a different start identity), not "a 200 came
       // back" — see gatewayRecovered.
-      await awaitGatewayBack(r.start_id ?? null)
+      await awaitGatewayBack(r.startId)
     } catch (e: unknown) {
       // Bare transport text ("Failed to fetch") says nothing on its own, and this
       // lands in a persistent banner — lead with what failed.
@@ -1003,10 +1015,10 @@ export default function DevFleetPage() {
     if (!ok) return
     setFlag(w.name + ':makelive', true)
     try {
-      const r = await api.postGateway<{
+      const r = await api.postHost<{
         ok?: boolean; error?: string; start_id?: string | null
         staged_only?: boolean; cancelled?: boolean; notice?: string
-      }>('/make-live', cancellingStage && stagedWorktree?.path
+      }>(api.CUTOVER_PATH, cancellingStage && stagedWorktree?.path
         // Bind the cancel to the stage the operator confirmed: the backend
         // refuses (stage_changed) if another tab re-staged between the dialog
         // and this POST, instead of silently discarding a stage never seen.

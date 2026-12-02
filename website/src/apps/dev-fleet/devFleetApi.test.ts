@@ -67,27 +67,61 @@ describe('devFleetApi error shape', () => {
 })
 
 describe('devFleetApi namespaces', () => {
-  // The live-target cutover and the gateway restart are served by the GATEWAY
-  // process, not the sandboxed backend: the pointer they touch is masked from
-  // that backend and everything it spawns. `postGateway` must therefore aim at
+  // A pod token and the release worktree are served by the GATEWAY process, not
+  // the sandboxed backend. `postGateway` must therefore aim at
   // `/api/apps/dev-fleet/...` while everything else keeps the reverse-proxied
   // `/apps/dev-fleet/api/...`. A regression here would put the request back on
-  // a route the backend no longer serves (404) -- or, worse, one it should not.
+  // a route the backend does not serve (404) -- or, worse, one it should not.
   it('postGateway targets the in-gateway namespace', async () => {
     const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
       Promise.resolve(new Response('{"ok":true}', { status: 200 })),
     )
-    await api.postGateway('/make-live', { path: '/wt' })
-    await api.postGateway('/restart-gateway', {})
+    await api.postGateway('/pod-token', { name: 'feat' })
+    await api.postGateway('/create-release-worktree', {})
     const urls = spy.mock.calls.map((c) => (typeof c[0] === 'string' ? c[0] : (c[0] as Request).url))
-    expect(urls).toEqual(['/api/apps/dev-fleet/make-live', '/api/apps/dev-fleet/restart-gateway'])
+    expect(urls).toEqual(['/api/apps/dev-fleet/pod-token', '/api/apps/dev-fleet/create-release-worktree'])
     expect(api.GATEWAY_BASE).toBe('/api/apps/dev-fleet')
+  })
+
+  // Make live and Restart are the gateway's own routes, which name no app: the
+  // cutover is core's, owner only, and the restart is the one Settings → About uses.
+  it('postHost sends Make live and Restart to the gateway routes, with no app namespace', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
+      Promise.resolve(new Response('{"ok":true}', { status: 200 })),
+    )
+    await api.postHost(api.CUTOVER_PATH, { path: '/wt' })
+    await api.postHost(api.RESTART_PATH, {})
+    const calls = spy.mock.calls.map((c) => [c[0], (c[1] as RequestInit).method, (c[1] as RequestInit).body])
+    expect(calls).toEqual([
+      ['/api/gateway/live-target/cutover', 'POST', '{"path":"/wt"}'],
+      ['/api/restart', 'POST', '{}'],
+    ])
   })
 
   it('post keeps the reverse-proxied backend namespace', async () => {
     const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"ok":true}', { status: 200 }))
     await api.post('/sync', {})
     expect(spy.mock.calls[0][0]).toBe('/apps/dev-fleet/api/sync')
+  })
+})
+
+describe('devFleetApi restartState', () => {
+  // `POST /api/restart` names no start identity and takes no removal lease into
+  // account, so a restart reads both from the backend's health first.
+  it('reads the start identity and the restart refusal the backend reports', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ status: 'ok', start_id: '12345', restart_refusal: 'a worktree removal is in progress' }), { status: 200 }),
+    )
+    await expect(api.restartState()).resolves.toEqual({ startId: '12345', refusal: 'a worktree removal is in progress' })
+    expect(spy.mock.calls[0][0]).toBe('/apps/dev-fleet/api/health')
+  })
+
+  it('is empty when the backend reports neither or cannot be read', async () => {
+    mockResponse(JSON.stringify({ status: 'ok', start_id: null, restart_refusal: null }), 200)
+    await expect(api.restartState()).resolves.toEqual({ startId: null, refusal: null })
+    vi.restoreAllMocks()
+    mockResponse('backend gone', 502)
+    await expect(api.restartState()).resolves.toEqual({ startId: null, refusal: null })
   })
 })
 
