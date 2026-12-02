@@ -380,7 +380,19 @@ every wheel apply checks the pin again under the update lock before downloading
   (user config sits under the enterprise ceiling): the update prompt cannot be
   dismissed. It never refuses to *boot*: bricking a fleet on a policy typo would
   remove the surface an admin needs to fix it. An unparseable floor imposes none,
-  for the same reason. The gateway never restarts itself for a floor (maintainer
+  for the same reason. For the mandatory verdict (`UpdatePins.meets_min_version`)
+  a prerelease, nightly or post stamp, on the floor or on the running build,
+  reads as its release in either spelling (`0.12.3rc2`, `0.12.3.dev5`,
+  `0.12.3.post1` and `0.12.3-insider.2` all as `0.12.3`), with no channel
+  consulted, because a stable build can still carry its candidate's stamp
+  ([decision](../../decisions/2026-12-02-a-policy-minimum-version-reads-a-prerelease-as-its-release.md)).
+  So that verdict compares releases only: a floor cannot ask for "`0.12.3rc13`
+  or later" or for the final build over its candidates. Two other readers of a
+  floor keep PEP 440 order, folding the build's stamp only on the stable
+  channel: the release feed's own floor (`_feed_requires_update`) and the
+  refusal of a downgrade below the policy floor
+  (`_downgrade_target_below_min_version`).
+  The gateway never restarts itself for a floor (maintainer
   decision of 2026-11-10,
   [decision](../../decisions/2026-11-10-updates-never-restart-a-running-gateway.md)),
   so what "takes the update" means depends on the install
