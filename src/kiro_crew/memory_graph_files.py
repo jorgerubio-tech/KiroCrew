@@ -18,10 +18,12 @@ GRAPH_LAYOUT_FILE = "graph_layout.sqlite"
 #: Suffix of the file a running build writes before it is adopted.
 BUILDING_SUFFIX = ".building"
 
-#: What a graph route answers while the layout is current, and before the first
-#: build is in.
+#: What a graph route answers while the layout is current, before the first
+#: build is in, and when there is no layout because the last build failed (until
+#: the next try starts).
 STATUS_READY = "ready"
 STATUS_BUILDING = "building"
+STATUS_FAILED = "failed"
 #: Most nodes one box request returns.
 PAGE_CAP = 2000
 #: Characters of a node's label: enough to recognise it on hover.

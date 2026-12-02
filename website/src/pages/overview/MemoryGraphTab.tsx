@@ -244,7 +244,8 @@ function MemoryGraphTab({ store = '' }: { store?: string }) {
     queryKey: ['memory-graph', 'overview', store],
     queryFn: () => api.memoryGraphOverview(store),
     // The first open of a store starts its layout build: check again until it is in.
-    refetchInterval: q => (q.state.data?.status === 'building' ? 1000 : false),
+    // A failed build is tried again on a read after a minute, so keep reading, slower.
+    refetchInterval: q => (q.state.data?.status === 'building' ? 1000 : q.state.data?.status === 'failed' ? 15_000 : false),
   })
   const { data: overview, isError, error, isFetching, refetch } = overviewRead
   const clusters = useMemo(() => overview?.clusters ?? [], [overview])
@@ -1188,6 +1189,10 @@ function MemoryGraphTab({ store = '' }: { store?: string }) {
   if (failed && !ready) return <Card>{title}<div className="mb-3 flex flex-col items-start gap-2">
     {isError ? <ErrorNotice askAgent testId="memory-graph-load-error" title={i18nT('pages.overview.memoryGraphTab.load_failed')} message={errMessage(error) || i18nT('pages.overview.memoryGraphTab.load_failed_unknown')} messagePlacement="below" className="w-full" />
       : <p role="status" className="text-muted text-sm">{i18nT('pages.overview.memoryGraphTab.loading_graph_data')}</p>}
+    <Btn className="aria-disabled:opacity-30 aria-disabled:cursor-default" aria-disabled={isFetching || undefined} onClick={() => { if (!isFetching) void refetch() }}><RefreshCw className="lucide-inline" /> {i18nT('pages.overview.memoryGraphTab.retry')}</Btn>
+  </div></Card>
+  if (overview?.status === 'failed') return <Card>{title}<div className="mb-3 flex flex-col items-start gap-2">
+    <ErrorNotice askAgent testId="memory-graph-build-failed" title={i18nT('pages.overview.memoryGraphTab.load_failed')} message={i18nT('pages.overview.memoryGraphTab.build_failed')} messagePlacement="below" className="w-full" />
     <Btn className="aria-disabled:opacity-30 aria-disabled:cursor-default" aria-disabled={isFetching || undefined} onClick={() => { if (!isFetching) void refetch() }}><RefreshCw className="lucide-inline" /> {i18nT('pages.overview.memoryGraphTab.retry')}</Btn>
   </div></Card>
   if (!overview || overview.status === 'building') return <Card>{title}<p role="status" className="text-muted text-sm">{i18nT('pages.overview.memoryGraphTab.loading_graph_data')}</p></Card>

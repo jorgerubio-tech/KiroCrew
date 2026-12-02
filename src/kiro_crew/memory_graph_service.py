@@ -34,6 +34,7 @@ from kiro_crew.memory_graph_files import (
     BUILDING_SUFFIX,
     GRAPH_LAYOUT_FILE,
     STATUS_BUILDING,
+    STATUS_FAILED,
     STATUS_READY,
     building_name,
 )
@@ -44,6 +45,8 @@ logger = logging.getLogger(__name__)
 
 #: Seconds before a failed build is tried again.
 BUILD_RETRY_SECS = 60.0
+#: The clock the retry wait is timed on (tests replace it).
+_retry_clock = time.monotonic
 #: A store whose rows without a vector fell this recently is still embedding:
 #: its drift waits, so the layout is rebuilt once when embedding stops, not on
 #: every fifth of it.
@@ -117,8 +120,9 @@ class StoreGraph:
     # --- the one entry point ---------------------------------------------
 
     def refresh(self, tier: Any, now: datetime | None = None) -> str:
-        """Bring the layout up to date; return :data:`STATUS_READY` or
-        :data:`STATUS_BUILDING`. Blocking: call it from a worker thread."""
+        """Bring the layout up to date; return :data:`STATUS_READY`,
+        :data:`STATUS_BUILDING`, or :data:`STATUS_FAILED` when there is no
+        layout and the last build failed. Blocking: call it from a worker thread."""
         now = now or datetime.now(tz=timezone.utc)
         with self._lock:
             # While a build runs, a usable older file keeps serving and
@@ -129,9 +133,13 @@ class StoreGraph:
             if not building and self.sidecar.needs_rebuild(
                 self._width_at(stamp), hold_drift=embedding
             ):
-                if not (self._failed_at and time.monotonic() - self._failed_at < BUILD_RETRY_SECS):
+                if not (self._failed_at and _retry_clock() - self._failed_at < BUILD_RETRY_SECS):
                     self._start_build()
             if self.sidecar.meta() is None:
+                # A failed build waits out BUILD_RETRY_SECS with nothing running:
+                # say so, rather than "building" for a build that is not there.
+                if self._build is None and self._failed_at:
+                    return STATUS_FAILED
                 return STATUS_BUILDING
             if stamp != self._stamp:
                 self._reconcile(tier, now)
@@ -167,7 +175,7 @@ class StoreGraph:
             self._stamp = stamp
         else:
             logger.warning("memory graph build for %s exited %s", self.db_path, rc)
-            self._failed_at = time.monotonic()
+            self._failed_at = _retry_clock()
             try:
                 build.out.unlink()
             except FileNotFoundError:

@@ -1192,6 +1192,16 @@ describe('the memory graph over every memory', () => {
     expect(vi.mocked(api.memoryGraphOverview).mock.calls.length).toBeGreaterThanOrEqual(2)
   })
 
+  it('says a failed layout build failed, and draws once Retry reads a ready layout', async () => {
+    vi.mocked(api.memoryGraphOverview).mockResolvedValueOnce({ status: 'failed' } as never)
+    renderTab()
+    expect(await screen.findByTestId('memory-graph-build-failed')).toBeTruthy()
+    expect(screen.queryByText('Loading graph data…')).toBeNull()
+    expect(cosmos.instances.length).toBe(0)
+    fireEvent.click(screen.getByRole('button', { name: /Retry/ }))
+    await drawn()
+  })
+
   it('keeps search and filters when the canvas cannot start', async () => {
     cosmos.failNext = true
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})

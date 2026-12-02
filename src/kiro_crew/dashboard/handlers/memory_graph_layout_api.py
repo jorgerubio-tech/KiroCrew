@@ -1,7 +1,8 @@
 """The memory graph over every memory in a store, served from its layout file.
 
 ``GET /api/memory/graph/overview`` -- clusters, per-kind totals and bounds, or
-``{"status": "building"}`` while the first build runs.
+``{"status": "building"}`` while the first build runs, ``{"status": "failed"}``
+when it failed and the next try has not started.
 ``GET /api/memory/graph/nodes`` -- the nodes inside a box, heaviest first, paged.
 ``GET /api/memory/graph/search`` -- id, position, cluster and score of every
 record the Memories list's default word search finds.
