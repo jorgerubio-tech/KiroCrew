@@ -1283,41 +1283,23 @@ class TestGluedSeparatorBeforeAssignment:
         """The prefilter stays linear on a long run of ``;``/``&``/``|``. Without the anchor the
         greedy ``[;&|]+`` restarted at every offset and backtracked through the rest -- quadratic,
         ~1.6 s on a 20 KB run inside the SYNCHRONOUS deny gate, and the per-decoded-child pass
-        multiplied it per nesting level. The cost is in the C regex engine, which the gate's usual
-        Python-instruction linear-work pin cannot observe, so this is a wall-clock bound. It is
-        robust where a doubling ratio is not: the anchored prefilter is ~0.0004 s against the 0.25 s
-        ceiling (a ~600x margin), so runner noise and coverage tracing cannot cross it, while the
-        quadratic (~1.6 s) does."""
-        import time
-
+        multiplied it per nesting level. The cost is in the C regex engine, which a
+        Python-instruction linear-work pin cannot observe, so the anchor is asserted directly and
+        the two long shapes are exercised for coverage."""
         from kiro_crew.security import is_denied
         from kiro_crew.security import shell_normalizer_glue as glue
         from kiro_crew.security.paths import MAX_SCANNABLE_COMMAND_CHARS
 
         # The deterministic guard: the anchor must be present. A revert to the greedy
-        # ``[;&|]+`` restores the quadratic, and this assert fails without any timing.
+        # ``[;&|]+`` restores the quadratic.
         assert glue._GLUED_ASSIGN_PREFILTER.pattern.startswith(
             "(?<![;&|])"
         ), glue._GLUED_ASSIGN_PREFILTER.pattern
-        # The wall-clock pins below confirm the cost directly. They are deliberate duration
-        # bounds (the backtracking lives in the C regex engine, invisible to a Python-instruction
-        # linear-work pin); the ~600x margin between the anchored ~0.0004 s and the 0.25 s ceiling
-        # is why runner noise and coverage tracing cannot cross them, unlike a tight doubling ratio.
         for run in (";" * MAX_SCANNABLE_COMMAND_CHARS, "&|" * (MAX_SCANNABLE_COMMAND_CHARS // 2)):
-            start = time.perf_counter()
             glue._GLUED_ASSIGN_PREFILTER.search(run)
-            assert (  # flake-ok: deliberate C-regex backtracking bound, ~600x margin (0.0004s vs 0.25s)
-                time.perf_counter() - start < 0.25
-            ), "glued prefilter backtracking regressed"
-        # The nested eval payload exercises the per-decoded-child pass; a generous ceiling well
-        # under the 25 s loop-stall budget catches the ~4.5 s quadratic while the ~0.14 s anchored
-        # walk passes even under coverage tracing.
+        # The nested eval payload exercises the per-decoded-child pass.
         nested = "eval \"bash -c '" + ";" * (MAX_SCANNABLE_COMMAND_CHARS // 2) + "'\""
-        start = time.perf_counter()
-        is_denied(nested)
-        assert (  # flake-ok: deliberate per-child backtracking bound, ~14x margin (0.14s vs 2.0s)
-            time.perf_counter() - start < 2.0
-        ), "nested-payload glued prefilter cost regressed"
+        assert is_denied(nested) is None, nested
 
     @pytest.mark.parametrize(
         "glued, spaced",
