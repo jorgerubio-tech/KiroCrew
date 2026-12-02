@@ -16,7 +16,7 @@ import { contentHash } from '../lib/contentHash'
  *  is written back to the message), useful for tweaking a snippet before
  *  copying or running it. */
 const EditableCodeBlock = memo(function EditableCodeBlock(
-  { code, lang, complete, sourceStartLine, runYourselfCard = false, info, unclosed = false }: {
+  { code, lang, complete, sourceStartLine, sourceEndLine, runYourselfCard = false, info, unclosed = false }: {
     code: string; lang?: string; complete: boolean
     /** Draw a ```run-yourself fence as RunYourselfCard. Only the assistant
      *  chat transcript sets it (MarkdownRenderer `runYourselfCards`); on any
@@ -31,6 +31,8 @@ const EditableCodeBlock = memo(function EditableCodeBlock(
      *  markdown source, the handle for line-anchored code commenting (see
      *  codeComments.ts). Only set on sourcepos surfaces (artifact pages). */
     sourceStartLine?: number
+    /** Forwarded to `CodeBlock`: the fence's last source line (`ContentBlock.endLine`). */
+    sourceEndLine?: number
   },
 ) {
   useLanguageGeneration() // memo() bails out of the provider-level repaint; subscribe directly
@@ -107,7 +109,7 @@ const EditableCodeBlock = memo(function EditableCodeBlock(
   if (runYourselfCard && complete && !unclosed && lang === RUN_YOURSELF_LANG) return <RunYourselfCard code={code} summary={runYourselfSummary(info)} />
 
   if (!editing) {
-    return <CodeBlock code={code} lang={lang} complete={complete} headerActions={headerActions} footerActions={footerActions} sourceStartLine={sourceStartLine} />
+    return <CodeBlock code={code} lang={lang} complete={complete} headerActions={headerActions} footerActions={footerActions} sourceStartLine={sourceStartLine} sourceEndLine={sourceEndLine} />
   }
 
   return (

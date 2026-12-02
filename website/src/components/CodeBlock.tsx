@@ -265,7 +265,7 @@ function GutterButton(
 }
 
 export const CodeBlock = memo(function CodeBlock(
-  { code, lang, complete, headerActions, footerActions, sourceStartLine }: {
+  { code, lang, complete, headerActions, footerActions, sourceStartLine, sourceEndLine, 'data-sourcepos': sourcepos }: {
     code: string; lang?: string; complete: boolean; headerActions?: React.ReactNode
     /** Actions for the footer duplicate, when it differs from the header's.
      *  Defaults to `headerActions`. Exists because the header and footer are
@@ -280,6 +280,11 @@ export const CodeBlock = memo(function CodeBlock(
      *  renderer runs with source positions (artifact pages); combined with a
      *  mounted `CodeCommentContext` it enables line-anchored commenting. */
     sourceStartLine?: number
+    /** The block assembler's `endLine`, set beside `sourceStartLine`. */
+    sourceEndLine?: number
+    /** A fence the block assembler leaves to react-markdown has no `sourceStartLine`;
+     *  its block-relative `data-sourcepos` (rehypeSourcepos) places it instead. */
+    'data-sourcepos'?: string
   },
 ) {
   useLanguageGeneration() // memo() bails out of the provider-level repaint; subscribe directly
@@ -413,7 +418,10 @@ export const CodeBlock = memo(function CodeBlock(
 
   return (
     // 'code-block' is a stable theming hook — see website/docs/theming-contract.md
-    <div ref={nearRef} className="code-block group/code rounded-xl border border-border bg-bg-elevated overflow-hidden has-[>.pierre-surface:focus-visible]:outline-2 has-[>.pierre-surface:focus-visible]:outline-solid has-[>.pierre-surface:focus-visible]:outline-accent has-[>.pierre-surface:focus-visible]:outline-offset-[-2px]">
+    // `data-source-lines`: the fence's own source lines, opening to closing, which
+    // a copy of a preview selection as Markdown reads (markdownPanelSourcePos.ts),
+    // as it reads `data-sourcepos` on a fence without them.
+    <div ref={nearRef} data-source-lines={sourceStartLine != null && sourceEndLine != null ? `${sourceStartLine - 1}-${sourceEndLine}` : undefined} data-sourcepos={sourcepos} className="code-block group/code rounded-xl border border-border bg-bg-elevated overflow-hidden has-[>.pierre-surface:focus-visible]:outline-2 has-[>.pierre-surface:focus-visible]:outline-solid has-[>.pierre-surface:focus-visible]:outline-accent has-[>.pierre-surface:focus-visible]:outline-offset-[-2px]">
       <div className="flex items-center justify-between px-3 py-1">
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="text-muted text-[13px] font-mono">{lang || i18nT('components.codeBlock.code_label')}</span>

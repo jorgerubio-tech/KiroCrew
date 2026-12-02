@@ -3,8 +3,12 @@
  * walks a markdown-rendered DOM range back to the `data-sourcepos` spans
  * `rehypeSourcepos` emits, and `findCoords` is the plain-text fallback. Pure
  * DOM-and-string functions, no React; `MarkdownPanel` anchors inline comments
- * with them and re-exports both for their tests.
+ * with them and re-exports both for their tests, and copies a selection's
+ * source lines with `selectedMarkdownSource`.
  */
+
+import { codeShadowRoots, codeUnits } from '../utils/pierreShadow'
+import { containedSelectionRange } from '../utils/selectionContainment'
 
 /**
  * Locate the first char of `selected` in the raw source `content` and return
@@ -125,4 +129,141 @@ export function resolveSourcePos(range: Range, root: HTMLElement, content: strin
     if (span[i] === '\n') { ln++; cl = 1 } else cl++
   }
   return { line: ln, column: cl }
+}
+
+/**
+ * The 1-based `[first, last]` source lines of the nearest `data-sourcepos`
+ * element at or above `node` inside its `[data-block-start]` block, shifted by
+ * the block's own first line as in `resolveSourcePos`.
+ */
+function sourceLines(node: Node, root: HTMLElement): [number, number] | undefined {
+  let el = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement
+  while (el && el !== root && !el.hasAttribute('data-block-start') && !el.hasAttribute('data-sourcepos')) el = el.parentElement
+  const m = /^(\d+):\d+-(\d+):\d+$/.exec(el?.getAttribute('data-sourcepos') ?? '')
+  if (!el || !m) return undefined
+  const shift = +(el.closest('[data-block-start]')?.getAttribute('data-block-start') ?? '1') - 1
+  return [+m[1] + shift, +m[2] + shift]
+}
+
+/** A fenced code block's own source lines, opening fence to closing, as `CodeBlock` stamps them. */
+function fenceLines(unit: Element): [number, number] | undefined {
+  const m = /^(\d+)-(\d+)$/.exec(unit.getAttribute('data-source-lines') ?? '')
+  return m ? [+m[1], +m[2]] : undefined
+}
+
+/** An end of a selection: its outermost visible character, and the source lines of that character's element. */
+type SelectionEnd = { node: Text; offset: number; span: [number, number] }
+
+/**
+ * The source lines of `node` when it is an element `lineAt` can measure from: one
+ * stamped with its own position, other than a `<br>`, whose position takes in the
+ * line ending the `\n` rendered after it already counts.
+ */
+function landmarkLines(node: Node, root: HTMLElement): [number, number] | undefined {
+  const stamped = node.nodeType === Node.ELEMENT_NODE && node.nodeName !== 'BR' && (node as Element).hasAttribute('data-sourcepos')
+  return stamped ? sourceLines(node, root) : undefined
+}
+
+/**
+ * A selection end's source line: `resolveSourcePos`'s, else counted in rendered
+ * line breaks from the nearest known line on the end's own side, inside its
+ * element: the end of a stamped sibling before a first end, the start of one
+ * after a `last` end, else the element's own first or last line. Between the two
+ * a source line ending can render no break, but no break renders without one
+ * (short of a `&#10;`), so a first end can only land early and a last end late,
+ * inside the element's lines: every selected line is copied.
+ */
+function lineAt({ node, offset, span }: SelectionEnd, last: boolean, root: HTMLElement, content: string): number {
+  const at = document.createRange()
+  at.setStart(node, offset)
+  const line = resolveSourcePos(at, root, content)?.line
+  if (line !== undefined) return line
+  const el = node.parentElement?.closest('[data-sourcepos]')
+  if (!el) return last ? span[1] : span[0]
+  const kids = [...el.childNodes]
+  const own = kids.findIndex(kid => kid.contains(node))
+  const near = (last ? kids.slice(own + 1) : kids.slice(0, own).reverse()).find(kid => landmarkLines(kid, root))
+  const known = near && landmarkLines(near, root)
+  if (last) {
+    if (near) at.setEndBefore(near)
+    else at.setEnd(el, kids.length)
+  } else if (near) at.setStartAfter(near)
+  else at.setStart(el, 0)
+  const breaks = at.toString().match(/\n/g)?.length ?? 0
+  return last
+    ? Math.max(Math.min(known?.[0] ?? span[1], span[1]) - breaks, span[0])
+    : Math.min(Math.max(known?.[1] ?? span[0], span[0]) + breaks, span[1])
+}
+
+/**
+ * Whether `range` selects something inside `el`: text, or the shadow host a
+ * code block draws its lines in. A boundary that only touches its edge (the
+ * end a triple-click leaves at the start of the next block) does not count.
+ */
+function reachesInto(range: Range, el: Element): boolean {
+  if (!range.intersectsNode(el)) return false
+  const inside = document.createRange()
+  inside.selectNodeContents(el)
+  if (range.compareBoundaryPoints(Range.START_TO_START, inside) > 0) inside.setStart(range.startContainer, range.startOffset)
+  if (range.compareBoundaryPoints(Range.END_TO_END, inside) < 0) inside.setEnd(range.endContainer, range.endOffset)
+  return !inside.collapsed && (inside.toString().trim() !== '' || codeShadowRoots(el).some(r => inside.intersectsNode(r.host)))
+}
+
+/**
+ * The document's selection as far as it lies inside `root` (`containedSelectionRange`:
+ * a triple-click on the last block ends just past it), cloned so a later selection
+ * change cannot move it. Null when the selection is not `root`'s own (none, or text outside it too).
+ */
+export function selectionIn(root: HTMLElement | null): Range | null {
+  const sel = window.getSelection()
+  if (!root || !sel || sel.rangeCount === 0 || sel.isCollapsed) return null
+  return containedSelectionRange(sel.getRangeAt(0), root)?.cloneRange() ?? null
+}
+
+/**
+ * The Markdown source behind a selection in the rendered preview, as whole
+ * lines of `content`: from the line of the first selected character to the
+ * line of the last, blank lines at either end dropped. A code block draws its
+ * text where no source position reaches, so one the selection reaches into
+ * adds its own lines (`fenceLines`, or the nearest `data-sourcepos` at or above it),
+ * fences included; a block that marks neither (a diagram, a diff) adds
+ * none of its own at either end. The document's selection is read with
+ * `selectionIn`; `saved` is the selection a comment box was opened over, for when
+ * the document no longer holds one. Undefined when nothing selected can be
+ * placed.
+ */
+export function selectedMarkdownSource(root: HTMLElement, content: string, saved: Range | null): string | undefined {
+  const range = selectionIn(root) ?? saved
+  if (!range || range.collapsed || !root.contains(range.commonAncestorContainer)) return undefined
+  const lines = content.split('\n')
+  let first: SelectionEnd | undefined
+  let last: SelectionEnd | undefined
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+    if (range.comparePoint(node, 0) > 0) break
+    if (!range.intersectsNode(node)) continue
+    const span = sourceLines(node, root)
+    const from = node === range.startContainer ? range.startOffset : 0
+    const to = node === range.endContainer ? range.endOffset : node.length
+    const picked = node.data.slice(from, to)
+    if (!span || !picked.trim()) continue
+    first ??= { node, offset: from + picked.length - picked.trimStart().length, span }
+    last = { node, offset: to - 1 - (picked.length - picked.trimEnd().length), span }
+  }
+  let start = first ? lineAt(first, false, root, content) : Infinity
+  let end = last ? lineAt(last, true, root, content) : -Infinity
+  for (const unit of codeUnits(root)) {
+    const own = fenceLines(unit) ?? sourceLines(unit, root)
+    if (!own || !reachesInto(range, unit)) continue
+    start = Math.min(start, own[0])
+    end = Math.max(end, own[1])
+  }
+  start = Math.max(start, 1)
+  end = Math.min(end, lines.length)
+  while (start <= end && !lines[start - 1].trim()) start++
+  while (end >= start && !lines[end - 1].trim()) end--
+  if (start > end) return undefined
+  // A CRLF file keeps its line breaks; only the last line's own `\r` is dropped.
+  const source = lines.slice(start - 1, end).join('\n')
+  return source.endsWith('\r') ? source.slice(0, -1) : source
 }
