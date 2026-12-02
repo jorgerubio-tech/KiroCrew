@@ -28,9 +28,11 @@ PAGE_CAP = 2000
 LABEL_CHARS = 80
 
 
-def building_name(pid: int) -> str:
-    """The name a build in process *pid* writes before the file is adopted."""
-    return f".{GRAPH_LAYOUT_FILE}.{pid}{BUILDING_SUFFIX}"
+def building_name(attempt: object) -> str:
+    """The work file one build *attempt* writes before it is adopted; the
+    service names each attempt by its pid and a random part, so no two
+    attempts, even of one pid across an in-place restart, share a file."""
+    return f".{GRAPH_LAYOUT_FILE}.{attempt}{BUILDING_SUFFIX}"
 
 
 def is_graph_layout_file(rel_parts: Sequence[str]) -> bool:

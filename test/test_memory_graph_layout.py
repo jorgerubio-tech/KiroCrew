@@ -7,6 +7,7 @@ import math
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -804,6 +805,8 @@ def test_the_build_child_opens_no_console_window(tmp_path: Path, monkeypatch) ->
     monkeypatch.setattr(gl.subprocess, "Popen", lambda argv, **kw: seen.update(kw) or "child")
     assert gl.spawn_rebuild(tmp_path / "memory.db", tmp_path / "out.sqlite") == "child"
     assert seen["creationflags"] == _child_creationflags()
+    # Its output goes nowhere: no pipe that a chatty child could fill.
+    assert seen["stdout"] is gl.subprocess.DEVNULL
 
 
 def test_build_in_a_child_process_writes_the_file(tmp_path: Path, two_topics) -> None:
@@ -812,14 +815,26 @@ def test_build_in_a_child_process_writes_the_file(tmp_path: Path, two_topics) ->
     proc = gl.spawn_rebuild(store, out)
     try:
         # Half the per-test timeout, so a stalled child fails here, not by pytest-timeout.
-        assert proc.wait(timeout=60) == 0
+        try:
+            rc = proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            # Read before the kill: the build's time is its last write, so this
+            # tells "finished, then did not exit" from "never finished".
+            seconds = (LayoutSidecar(out).meta() or {}).get(gl.BUILD_SECONDS)
+            pytest.fail(
+                f"the build child did not exit in 60 s; build_seconds in its output: {seconds}"
+            )
+        assert rc == 0
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=10)
+        proc.stdin.close()
     meta = LayoutSidecar(out).meta()
     assert meta is not None
     assert meta["n"] == 120
+    # Its own time, for the gateway's log line on adoption.
+    assert meta[gl.BUILD_SECONDS] > 0
 
 
 def test_a_topic_is_named_by_words_not_numbers_and_never_twice() -> None:
