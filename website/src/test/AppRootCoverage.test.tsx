@@ -421,6 +421,22 @@ describe('App — update progress overlay', () => {
     }
   })
 
+  it('a container below the minimum version gets its prompt, though it reports no update', async () => {
+    // The lazy prompt mounted on `update_available` alone, which a container
+    // never sets, so its prompt never reached the page of a real dashboard.
+    const pull = 'docker pull ghcr.io/kirodotdev/kirocrew:0.4.1'
+    vi.mocked(api.status).mockResolvedValue({
+      ...STATUS, update_available: null, update_can_apply: false, update_managed_by: 'container',
+      update_required: true, update_min_version: '0.4.1', update_required_by_policy: true,
+      update_image_version: '0.4.1', update_image_command: pull,
+    } as never)
+    localStorage.setItem('mc-last-version', '0.4.0')
+    renderWithProviders(<App />, { route: '/chat' })
+    // Chain: the status answers, the lazy UpdateFoundModal import resolves, and it opens without a verdict record.
+    const prompt = await screen.findByRole('dialog', { name: 'Update required' }, namedCeiling('IMAGE_PROMPT_READY', 5000))
+    expect(within(prompt).getByText(pull)).toBeInTheDocument()
+  })
+
   it.each(['failed', 'error'] as const)('treats the %s step as terminal', async (step) => {
     // The apply worker pushes `failed` from its outer handler and `error` from
     // its per-step handlers (a fast-forward that will not apply, pip refusing

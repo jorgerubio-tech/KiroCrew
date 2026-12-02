@@ -63,6 +63,16 @@ def release_notes_url(ref: str) -> str:
     return _RELEASE_NOTES_URL.format(ref=ref)
 
 
+def pull_command(ref: str) -> str:
+    """The command that pulls the image ``publish-docker.yml`` tagged for git tag *ref*.
+
+    Composed from the fixed registry and repository, never from a feed field,
+    so the dashboard may offer it for copying as it stands.
+    """
+    tag = ref[1:] if ref.startswith("v") else ref
+    return f"docker pull {_REGISTRY.removeprefix('https://')}/{_REPOSITORY}:{tag}"
+
+
 async def image_is_pullable(ref: str) -> bool:
     """True only when GHCR answers 200 for the manifest of tag *ref*."""
     tag = ref[1:] if ref.startswith("v") else ref

@@ -124,9 +124,9 @@ import { DockMatesTiles, useDockMates } from './shell/nav/matesDock'
 
 // Lazy on purpose: the update-found popup (its policy module, Trans runtime
 // wiring, and mutation plumbing) is dead weight for every session without an
-// update, and the app-core chunk is at its size budget. The `updateAvailable`
-// mount gate at the render site means the chunk is fetched exactly when it
-// can render.
+// update, and the app-core chunk is at its size budget. The mount gate at the
+// render site (`updateAvailable || imageUpdateRequired`) means the chunk is
+// fetched only when it can render.
 const UpdateFoundModal = lazy(() => import('./components/UpdateFoundModal'))
 // Lazy for the same budget: it decides its own visibility (KAS backend + a
 // lapsed stored sign-in), so it is always mounted and its chunk is fetched once
@@ -461,6 +461,9 @@ export default function App() {
     setUpdateError, reportProblemOpen, setReportProblemOpen, effectiveCollapsed, activePath,
     libraryNavActive, discoverNavActive, isChat, needsFixedHeight, navRowActive, membersRoute, mobileSingle,
   } = shell
+  // A container never reports an update. Below the minimum version it names an
+  // image to pull, and the update-found prompt mounts on that.
+  const imageUpdateRequired = useAppSelector(s => s.dashboard.status?.update_required === true && !!s.dashboard.status?.update_image_version)
   // A relay Crew pane whose desktop app did not ask for a header: an older app,
   // whose own top bar is the only one in the window.
   const paneWithoutHeader = relayCrewPane && !relayPaneHeader
@@ -950,7 +953,7 @@ export default function App() {
               overlay is open, so two trapped dialogs never stack and fight over
               Tab; each takes its turn once the other closes, with its state intact. */}
           <UpdateModal held={showChangelog || shortcutsOpen || updating || showUpdateModal} />
-          {updateAvailable && (
+          {(updateAvailable || imageUpdateRequired) && (
             <Suspense fallback={null}>
               <UpdateFoundModal held={showChangelog || shortcutsOpen || updating || showUpdateModal} />
             </Suspense>
